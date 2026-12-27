@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>JSK Creation — Your Bill</title>
+  <meta name="theme-color" content="#4A0D17">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+  <style>
+    :root { --maroon:#6E1423; --maroon-deep:#4A0D17; --gold:#B8842E; --gold-pale:#F3DFA9; --ink:#2B1810; --ink-soft:#6B5745; --line:#E4D4AC; --ivory:#FBF6EA; --paper:#FFFDF8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--ivory); color: var(--ink); font-family: 'IBM Plex Sans', system-ui, sans-serif; line-height: 1.5; }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 24px 16px 48px; }
+    .bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .bar a { color: var(--maroon); font-weight: 600; text-decoration: none; }
+    .btn { border: 1px solid var(--maroon); background: var(--maroon); color: #FFF8E6; padding: 9px 16px; border-radius: 9px; font: inherit; font-weight: 600; cursor: pointer; }
+    .sheet { background: var(--paper); border-radius: 14px; padding: 28px; box-shadow: 0 8px 24px rgba(74,13,23,.10); }
+    .head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; border-bottom: 2px solid var(--maroon); padding-bottom: 12px; }
+    .brand { font-family: 'Fraunces', serif; font-size: 1.6rem; color: var(--maroon); }
+    .brand small { display: block; font-family: 'IBM Plex Sans', sans-serif; font-size: .8rem; color: var(--ink-soft); }
+    .meta { text-align: right; font-size: .92rem; }
+    .meta strong { font-family: 'IBM Plex Mono', monospace; color: var(--maroon); }
+    .client { margin: 14px 0; font-size: .95rem; }
+    .client .label { font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-soft); }
+    table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+    th, td { border-bottom: 1px solid var(--line); padding: 8px 4px; text-align: left; vertical-align: top; }
+    th { font-size: .75rem; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-soft); }
+    .num { text-align: right; font-family: 'IBM Plex Mono', monospace; white-space: nowrap; }
+    .totals { display: grid; gap: 4px; justify-items: end; margin-top: 14px; font-family: 'IBM Plex Mono', monospace; font-size: .92rem; }
+    .totals > div { display: flex; gap: 24px; justify-content: space-between; min-width: 240px; }
+    .grand { font-weight: 800; font-size: 1.1rem; color: var(--maroon); border-top: 1px solid var(--line); padding-top: 4px; }
+    .note { margin-top: 18px; background: var(--gold-pale); border-radius: 10px; padding: 12px 14px; font-size: .9rem; }
+    .foot { margin-top: 18px; text-align: center; font-size: .8rem; color: var(--ink-soft); }
+    .err { text-align: center; padding: 40px 10px; color: var(--ink-soft); }
+    @media (max-width: 560px) { .sheet { padding: 16px; } .meta { text-align: left; } .totals > div { min-width: 0; width: 100%; } }
+    @media print {
+      body { background: #fff; }
+      .bar, .note-print { display: none !important; }
+      .sheet { box-shadow: none; padding: 0; }
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar no-print">
+    <a href="index.html">← JSK Creation</a>
+    <button class="btn" id="printBtn" type="button">Print / Save as PDF</button>
+  </div>
+  <main id="bill"></main>
+</div>
+<script>
+(function () {
+  var root = document.getElementById('bill');
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function rs(n) {
+    return 'Rs. ' + Number(n || 0).toLocaleString('en-PK', { maximumFractionDigits: 0 });
+  }
+  function fromB64url(s) {
+    s = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var bin = atob(s), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+  function fmtDate(d) {
+    // d is YYYYMMDD
+    if (!/^\d{8}$/.test(d || '')) return '';
+    return d.slice(6, 8) + '/' + d.slice(4, 6) + '/' + d.slice(0, 4);
+  }
+  function show(html) { root.innerHTML = html; }
+
+  var data;
+  try {
+    var hash = (location.hash || '').slice(1);
+    if (!hash) throw new Error('no bill');
+    data = JSON.parse(fromB64url(hash));
+  } catch (e) {
+    show('<div class="sheet err"><p>This bill link is not valid. Please ask JSK Creation to send it again.</p></div>');
+    return;
+  }
+
+  var lines = Array.isArray(data.l) ? data.l : [];
+  var subtotal = 0;
+  var rows = lines.map(function (l, i) {
+    var qty = Number(l[2]) || 0, rate = Number(l[3]) || 0, amount = qty * rate;
+    subtotal += amount;
+    return '<tr><td>' + (i + 1) + '</td>' +
+      '<td>' + esc(l[0]) + (l[1] ? '<br><small style="color:#6B5745">' + esc(l[1]) + '</small>' : '') + '</td>' +
+      '<td class="num">' + qty + '</td>' +
+      '<td class="num">' + rs(rate) + '</td>' +
+      '<td class="num">' + rs(amount) + '</td></tr>';
+  }).join('');
+
+  var delivery = Number(data.v) || 0, discount = Number(data.x) || 0;
+  var total = data.t != null ? Number(data.t) : subtotal + delivery - discount;
+  var date = fmtDate(data.d);
+
+  show(
+    '<div class="sheet">' +
+      '<div class="head">' +
+        '<div class="brand">JSK Creation<small>Jewellery raw materials</small></div>' +
+        '<div class="meta">Bill no. <strong>' + esc(data.n) + '</strong>' + (date ? '<br>Date: ' + esc(date) : '') + '</div>' +
+      '</div>' +
+      (data.c ? '<div class="client"><div class="label">Billed to</div><strong>' + esc(data.c) + '</strong></div>' : '') +
+      '<table><thead><tr><th>#</th><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>' +
+      '<tbody>' + (rows || '<tr><td colspan="5">No items</td></tr>') + '</tbody></table>' +
+      '<div class="totals">' +
+        '<div><span>Subtotal</span><span>' + rs(subtotal) + '</span></div>' +
+        (delivery ? '<div><span>Delivery</span><span>' + rs(delivery) + '</span></div>' : '') +
+        (discount ? '<div><span>Discount</span><span>- ' + rs(discount) + '</span></div>' : '') +
+        '<div class="grand"><span>Total</span><span>' + rs(total) + '</span></div>' +
+      '</div>' +
+      '<div class="note">Payment details were sent to you on WhatsApp with this bill. Please share your payment screenshot there to confirm the order.</div>' +
+      '<div class="foot">JSK Creation · WhatsApp 0305 2181963</div>' +
+    '</div>'
+  );
+
+  document.getElementById('printBtn').addEventListener('click', function () { window.print(); });
+  document.title = 'JSK Creation — Bill ' + (data.n || '');
+})();
+</script>
+</body>
+</html>

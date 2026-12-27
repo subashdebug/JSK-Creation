@@ -1,0 +1,36 @@
+rules_version = '2';
+
+// JSK Creation: Firestore security rules
+// Paste this into Firebase Console > Firestore Database > Rules, then click Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Only signed-in staff (the warehouse login) can change anything
+    function isStaff() {
+      return request.auth != null;
+    }
+
+    // Products: anyone can read, only staff can add, edit or delete
+    match /items/{itemId} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+
+    // Customer orders: anyone can place one (it must start as pending); only staff can read or change them
+    match /orders/{orderId} {
+      allow create: if request.resource.data.status == 'pending';
+      allow read, update, delete: if isStaff();
+    }
+
+    // Invoices: staff only
+    match /invoices/{invoiceId} {
+      allow read, write: if isStaff();
+    }
+
+    // Settings: the storefront can read 'store' (categories and the pre-booking switch); bank details stay staff only
+    match /settings/{docId} {
+      allow read: if docId == 'store' || isStaff();
+      allow write: if isStaff();
+    }
+  }
+}
