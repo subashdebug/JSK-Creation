@@ -1,0 +1,1692 @@
+import { FIREBASE_CONFIG, SITE_URL } from './firebase-config.js';
+
+/* ---------- Config ---------- */
+const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
+const JSPDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+const CLOUD_ON = FIREBASE_CONFIG.projectId && FIREBASE_CONFIG.projectId !== 'YOUR_PROJECT_ID';
+const KEY = {
+  items: 'jsk-items-cache',          // same key the storefront reads
+  orders: 'jsk-orders',              // same key the storefront writes in local mode
+  invoices: 'jsk-wh-invoices',
+  bank: 'jsk-wh-bank',
+  pass: 'jsk-wh-pass',
+  auth: 'jsk-wh-auth',
+  store: 'jsk-store'               // categories + pre-booking switch, read by the storefront too
+};
+const DEFAULT_CATS = ['Traditional / Regional', 'Crystal & Beads', 'Kundan', 'AD Kundan', 'Fancy Kundan', 'Pendant', 'Chains & Dori', 'Wire & Tar', 'Jewellery Findings', 'Accessories'];
+const COLOR_SETS = {
+  none: null,
+  kundan: [{ label: 'Gold', m: 1 }, { label: 'Rani Pink', m: 1.1 }, { label: 'Green', m: 1.1 }, { label: 'Multicolor', m: 1.2 }],
+  metal: [{ label: 'Gold', m: 1 }, { label: 'Silver', m: 1 }],
+  ivory: [{ label: 'Ivory', m: 1 }, { label: 'Cream', m: 1 }]
+};
+const PH = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60"><rect width="60" height="60" fill="#F1E6C9"/><circle cx="30" cy="30" r="16" fill="#B8842E"/></svg>');
+const TITLES = { dashboard: 'Dashboard', orders: 'Naya Order', inventory: 'Inventory', categories: 'Categories', 'invoice-new': 'New Invoice', invoices: 'Invoice History', earnings: 'Monthly Earnings', bank: 'Bank Details', data: 'Settings / Data' };
+
+/* ---------- State ---------- */
+const S = { items: [], orders: [], invoices: [], bank: { accounts: [], defaultId: '' }, store: { categories: [], prebooking: true } };
+let db = null, fsLib = null, booted = false;
+let auth = null, authLib = null;
+let draft = freshDraft();
+let editBankId = '';
+let jsPdfPromise = null;
+
+/* ---------- Helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const round2 = (n) => Math.round(n * 100) / 100;
+const fmt = (n) => 'Rs.' + Number(n || 0).toFixed(2);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const refOf = (id) => String(id).slice(-8).toUpperCase();
+const karachiDate = (iso) => new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' });
+const karachiDateTime = (iso) => new Date(iso).toLocaleString('en-GB', { timeZone: 'Asia/Karachi' });
+const byNewest = (a, b) => String(b.createdAt).localeCompare(String(a.createdAt));
+const readLS = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const clean = (o) => JSON.parse(JSON.stringify(o));
+const currentPage = () => { const p = (location.hash || '#dashboard').slice(1); return TITLES[p] ? p : 'dashboard'; };
+function freshDraft() { return { client: { name: '', phone: '', address: '' }, lines: [], delivery: 0, adjustments: 0, discount: 0 }; }
+
+function toast(msg, err = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (err ? ' err' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), 2800);
+}
+
+function openModal(html) {
+  const m = $('#modal');
+  $('#modalBody').innerHTML = html;
+  m.hidden = false;
+  $$('[data-close]', m).forEach(b => b.addEventListener('click', closeModal));
+  return $('#modalBody');
+}
+function closeModal() { $('#modal').hidden = true; $('#modalBody').innerHTML = ''; }
+
+/* ---------- Auth (SHA-256 password, convenience gate) ---------- */
+async function sha256(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function isAuthed() { return !!(sessionStorage.getItem(KEY.auth) || localStorage.getItem(KEY.auth)); }
+function setupLockForm() {
+  if (CLOUD_ON) {
+    // Firebase sign-in: staff email and password from Firebase Authentication
+    $('#emailWrap').hidden = false;
+    $('#email').required = true;
+    $('#pw2Wrap').hidden = true;
+    $('#pw2').required = false;
+    $('#lockTitle').textContent = 'Staff sign in';
+    $('#lockSub').textContent = 'Use the email and password your manager gave you.';
+    $('#authBtn').textContent = 'Sign in';
+    return;
+  }
+  $('#emailWrap').hidden = true;
+  $('#email').required = false;
+  const isSetup = !localStorage.getItem(KEY.pass);
+  $('#lockTitle').textContent = isSetup ? 'Set a staff password' : 'Sign in';
+  $('#lockSub').textContent = isSetup ? 'First run. Choose a password for this ledger (at least 6 characters).' : 'Enter the staff password.';
+  $('#pw2Wrap').hidden = !isSetup;
+  $('#pw2').required = isSetup;
+  $('#authBtn').textContent = isSetup ? 'Save password' : 'Sign in';
+}
+$('#authForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const err = $('#authError');
+  err.textContent = '';
+  if (!crypto?.subtle) { err.textContent = 'Open this page through https or a local server (localhost).'; return; }
+  const pw = $('#pw').value;
+  const remember = $('#remember').checked;
+  if (CLOUD_ON) {
+    const btn = $('#authBtn');
+    btn.disabled = true;
+    try {
+      await authLib.setPersistence(auth, remember ? authLib.browserLocalPersistence : authLib.browserSessionPersistence);
+      await authLib.signInWithEmailAndPassword(auth, $('#email').value.trim(), pw);
+      e.target.reset();   // onAuthStateChanged opens the app
+    } catch (ex) {
+      err.textContent = cloudError(ex);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  try {
+    const stored = localStorage.getItem(KEY.pass);
+    if (!stored) {
+      if (pw.length < 6) { err.textContent = 'Use at least 6 characters.'; return; }
+      if (pw !== $('#pw2').value) { err.textContent = 'Passwords do not match.'; return; }
+      localStorage.setItem(KEY.pass, await sha256(pw));
+    } else if ((await sha256(pw)) !== stored) {
+      err.textContent = 'Wrong password.';
+      return;
+    }
+    (remember ? localStorage : sessionStorage).setItem(KEY.auth, '1');
+    e.target.reset();
+    startApp();
+  } catch {
+    err.textContent = 'Something went wrong. Please try again.';
+  }
+});
+$('#logoutBtn').addEventListener('click', async () => {
+  localStorage.removeItem(KEY.auth);
+  sessionStorage.removeItem(KEY.auth);
+  if (CLOUD_ON && auth) await authLib.signOut(auth);
+  location.reload();
+});
+
+/* ---------- Data layer: cloud when configured, otherwise local ---------- */
+function loadLocal() {
+  S.items = readLS(KEY.items, []);
+  S.orders = readLS(KEY.orders, []);
+  S.invoices = readLS(KEY.invoices, []);
+  S.bank = readLS(KEY.bank, { accounts: [], defaultId: '' });
+  S.store = { ...S.store, ...readLS(KEY.store, {}) };
+}
+function persist(col) {
+  const k = col === 'bank' ? KEY.bank : KEY[col];
+  localStorage.setItem(k, JSON.stringify(S[col]));
+}
+function renderLive() {
+  updateBadge();
+  if (currentPage() !== 'invoice-new') renderCurrent();
+}
+function putDoc(col, obj) {
+  const arr = S[col];
+  const i = arr.findIndex(x => x.id === obj.id);
+  const prev = i >= 0 ? arr[i] : null;
+  if (i >= 0) arr[i] = obj; else arr.unshift(obj);
+  if (db) {
+    fsLib.setDoc(fsLib.doc(db, col, obj.id), clean(obj)).catch(err => toast('Sync failed: ' + err.message, true));
+  } else {
+    try { persist(col); } catch (err) {
+      // Storage full or blocked: roll back so the old record (and its photo) stays as it was
+      if (i >= 0) arr[i] = prev; else arr.shift();
+      throw err;
+    }
+  }
+  renderLive();
+}
+function removeDoc(col, id) {
+  S[col] = S[col].filter(x => x.id !== id);
+  if (db) fsLib.deleteDoc(fsLib.doc(db, col, id)).catch(err => toast('Sync failed: ' + err.message, true));
+  else persist(col);
+  renderLive();
+}
+function saveBank() {
+  if (db) fsLib.setDoc(fsLib.doc(db, 'settings', 'bank'), clean(S.bank)).catch(err => toast('Sync failed: ' + err.message, true));
+  else persist('bank');
+}
+// Loads the Firebase libraries once: app, authentication and the Firestore database
+async function loadCloudLibs() {
+  if (db) return;
+  const appLib = await import(FB + 'firebase-app.js');
+  authLib = await import(FB + 'firebase-auth.js');
+  fsLib = await import(FB + 'firebase-firestore.js');
+  const app = appLib.initializeApp(FIREBASE_CONFIG);
+  auth = authLib.getAuth(app);
+  db = fsLib.getFirestore(app);
+}
+// Live listeners start only after a staff member has signed in
+function startCloudSync() {
+  $('#syncState').textContent = 'Connecting…';
+  const onErr = err => { $('#syncState').textContent = 'Offline'; toast('Sync problem: ' + err.message, true); };
+  ['items', 'orders', 'invoices'].forEach(col => {
+    fsLib.onSnapshot(fsLib.collection(db, col), snap => {
+      S[col] = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      if (col === 'items') localStorage.setItem(KEY.items, JSON.stringify(S.items));
+      $('#syncState').textContent = 'Live';
+      renderLive();
+    }, onErr);
+  });
+  fsLib.onSnapshot(fsLib.doc(db, 'settings', 'bank'), snap => {
+    if (snap.exists()) S.bank = snap.data();
+    renderLive();
+  }, onErr);
+  fsLib.onSnapshot(fsLib.doc(db, 'settings', 'store'), snap => {
+    if (snap.exists()) S.store = { ...S.store, ...snap.data() };
+    renderLive();
+  }, onErr);
+}
+function cloudError(ex) {
+  const code = ex?.code || '';
+  if (/invalid-credential|wrong-password|user-not-found|invalid-email/.test(code)) return 'Wrong email or password.';
+  if (code.includes('too-many-requests')) return 'Too many attempts. Wait a few minutes and try again.';
+  if (code.includes('network')) return 'No internet connection.';
+  if (code.includes('user-disabled')) return 'This account has been disabled. Ask the owner.';
+  return 'Could not sign in: ' + (ex?.message || 'unknown error');
+}
+function updateBadge() {
+  const n = S.orders.filter(o => o.status === 'pending').length;
+  const b = $('#pendingBadge');
+  b.textContent = n;
+  b.hidden = n === 0;
+}
+
+/* ---------- Routing and shell ---------- */
+const RENDER = {
+  dashboard: () => renderDashboard(),
+  orders: () => renderOrders(),
+  inventory: () => renderInventory(),
+  categories: () => renderCategories(),
+  'invoice-new': () => renderInvoiceNew(),
+  invoices: () => renderInvoices(),
+  earnings: () => renderEarnings(),
+  bank: () => renderBank(),
+  data: () => renderData()
+};
+function renderCurrent() { RENDER[currentPage()]?.(); }
+function route() {
+  const p = currentPage();
+  $$('.page').forEach(s => { s.hidden = s.id !== 'page-' + p; });
+  $$('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === p));
+  $('#viewTitle').textContent = TITLES[p];
+  renderCurrent();
+}
+function startApp() {
+  $('#lock').hidden = true;
+  $('#app').hidden = false;
+  if (!booted) {
+    booted = true;
+    loadLocal();
+    if (CLOUD_ON) startCloudSync(); else $('#syncState').textContent = 'Local';
+  }
+  route();
+}
+function showLock() {
+  $('#app').hidden = true;
+  $('#lock').hidden = false;
+  setupLockForm();
+}
+window.addEventListener('hashchange', () => { if (booted) route(); });
+
+/* ---------- Dashboard ---------- */
+function renderDashboard() {
+  const today = karachiDate(new Date().toISOString());
+  const month = today.slice(0, 7);
+  const sum = list => round2(list.reduce((s, i) => s + (Number(i.total) || 0), 0));
+  const todayInv = S.invoices.filter(i => karachiDate(i.createdAt) === today);
+  const monthInv = S.invoices.filter(i => karachiDate(i.createdAt).startsWith(month));
+  const pending = S.orders.filter(o => o.status === 'pending').length;
+  const low = S.items.filter(i => (Number(i.stock) || 0) < 5);
+  const recent = [...S.invoices].sort(byNewest).slice(0, 8);
+  $('#page-dashboard').innerHTML = `
+    <div class="cards">
+      <div class="stat">Today's sales<b>${fmt(sum(todayInv))}</b></div>
+      <div class="stat">This month<b>${fmt(sum(monthInv))}</b></div>
+      <div class="stat">Pending orders<b>${pending}</b></div>
+      <div class="stat">Low stock items<b>${low.length}</b></div>
+    </div>
+    <div class="panel"><h2>Recent invoices</h2>${invoiceTable(recent, false)}</div>
+    <div class="panel"><h2>Low stock</h2>
+      ${low.length ? `<ul>${low.slice(0, 10).map(i => `<li>${esc(i.name)}: ${i.stock ?? 0} left</li>`).join('')}</ul>` : '<p class="muted">Nothing running low.</p>'}
+    </div>`;
+}
+
+/* ---------- Naya Order ---------- */
+function orderCard(o) {
+  const c = o.customer || {};
+  const ref = refOf(o.id);
+  const btn = (act, label, cls = '') => `<button class="btn sm ${cls}" data-act="${act}" data-id="${esc(o.id)}">${label}</button>`;
+  const actions = {
+    pending: btn('confirm', 'Confirm') + btn('bill', 'Bill', 'gold') + btn('dismiss', 'Dismiss', 'danger'),
+    confirmed: btn('bill', 'Bill', 'gold') + btn('dismiss', 'Dismiss', 'danger'),
+    billed: btn('send-order', 'Send to Client', 'primary'),
+    dismissed: ''
+  }[o.status] || '';
+  return `
+    <article class="order">
+      <header>
+        <strong class="mono">#${ref}</strong>
+        <span class="muted">${karachiDateTime(o.createdAt)}</span>
+        <span>${o.hasPreorder ? '<span class="pill">Pre-order</span> ' : ''}<span class="pill">${esc(o.status)}</span></span>
+      </header>
+      <div>
+        <strong>${esc(c.name)}</strong> · <span class="mono">${esc(c.phone)}</span><br>
+        <span class="muted">${esc(c.address)}${c.city ? ', ' + esc(c.city) : ''}</span>
+        ${c.notes ? `<br><em class="muted">${esc(c.notes)}</em>` : ''}
+      </div>
+      <table><tbody>
+        ${(o.lines || []).map(l => `<tr>
+          <td>${esc(l.name)}<div class="muted">${esc(l.variant)}</div></td>
+          <td class="num">${l.qty} ×</td>
+          <td class="num">${fmt(l.price)}</td></tr>`).join('')}
+      </tbody></table>
+      <div class="total right">${fmt(o.total)}</div>
+      <div class="actions">${actions}</div>
+    </article>`;
+}
+function renderOrders() {
+  const active = S.orders.filter(o => o.status === 'pending' || o.status === 'confirmed').sort(byNewest);
+  const done = S.orders.filter(o => o.status === 'billed' || o.status === 'dismissed').sort(byNewest);
+  $('#page-orders').innerHTML = `
+    <div class="orders">${active.map(orderCard).join('') || '<p class="muted">No new orders right now.</p>'}</div>
+    <details class="panel" style="margin-top:18px"><summary>Done (${done.length})</summary>
+      <div class="orders" style="margin-top:12px">${done.map(orderCard).join('') || '<p class="muted">Nothing here yet.</p>'}</div>
+    </details>`;
+}
+$('#page-orders').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const order = S.orders.find(o => o.id === b.dataset.id);
+  if (!order) return;
+  try {
+    switch (b.dataset.act) {
+      case 'confirm': putDoc('orders', { ...order, status: 'confirmed' }); toast('Order confirmed'); break;
+      case 'dismiss': putDoc('orders', { ...order, status: 'dismissed' }); toast('Order dismissed'); break;
+      case 'bill': {
+        const inv = billOrder(order);
+        toast('Bill ' + inv.billNo + ' created');
+        openSendPanel(inv);
+        break;
+      }
+      case 'send-order': {
+        const inv = S.invoices.find(i => i.id === order.invoiceId);
+        if (inv) openSendPanel(inv); else toast('Invoice not found', true);
+        break;
+      }
+    }
+  } catch (err) { toast(err.message, true); }
+});
+
+function nextBillNo() { return Math.max(1000, ...S.invoices.map(i => Number(i.billNo) || 0)) + 1; }
+function makeInvoice(f) {
+  const subtotal = round2(f.lines.reduce((s, l) => s + l.amount, 0));
+  const total = round2(subtotal + (+f.delivery || 0) + (+f.adjustments || 0) - (+f.discount || 0));
+  const inv = {
+    id: uid(), billNo: nextBillNo(), createdAt: new Date().toISOString(), client: f.client, lines: f.lines,
+    delivery: +f.delivery || 0, adjustments: +f.adjustments || 0, discount: +f.discount || 0,
+    subtotal, total, sentOn: null, orderId: f.orderId || null
+  };
+  putDoc('invoices', inv);
+  return inv;
+}
+// Stock moves: dir = -1 when billed, +1 when an invoice is deleted
+function adjustStock(lines, dir) {
+  lines.forEach(l => {
+    if (!l.itemId) return;
+    const it = S.items.find(x => x.id === l.itemId);
+    if (it) putDoc('items', { ...it, stock: Math.max(0, (Number(it.stock) || 0) + dir * (Number(l.qty) || 0)) });
+  });
+}
+function billOrder(o) {
+  const c = o.customer || {};
+  const lines = (o.lines || []).map(l => {
+    const qty = Number(l.qty) || 1, rate = Number(l.price) || 0;
+    return { itemId: l.itemId || null, name: l.name, variant: l.variant || '', qty, rate, amount: round2(qty * rate) };
+  });
+  const inv = makeInvoice({
+    client: { name: c.name || '', phone: c.phone || '', address: [c.address, c.city].filter(Boolean).join(', ') },
+    lines, delivery: 0, adjustments: 0, discount: 0, orderId: o.id
+  });
+  adjustStock(lines, -1);
+  putDoc('orders', { ...o, status: 'billed', invoiceId: inv.id });
+  return inv;
+}
+
+/* ---------- Inventory ---------- */
+function optionSummary(i) {
+  return [
+    i.unit === 'pc' ? 'Pack' : i.unit === 'len' ? 'Length' : '',
+    i.sizes ? 'Size' : '',
+    i.colorOpts ? 'Colour' : ''
+  ].filter(Boolean).join(' · ') || 'Fixed';
+}
+function renderInventory() {
+  refreshNewFormGroups();
+  const q = ($('#invSearch').value || '').trim().toLowerCase();
+  const list = S.items.filter(i => !q || (i.name + ' ' + i.group + ' ' + (i.sub || '')).toLowerCase().includes(q));
+  $('#invList').innerHTML = `
+    <div class="panel" style="overflow-x:auto">
+      <p class="muted">${list.length} item${list.length === 1 ? '' : 's'}</p>
+      <table><thead><tr><th></th><th>Item</th><th>Group</th><th class="num">Price</th><th class="num">Stock</th><th>Options</th><th></th></tr></thead>
+      <tbody>
+        ${list.map(i => `<tr>
+          <td><img class="thumb" src="${esc(i.thumb || PH)}" alt="" loading="lazy"></td>
+          <td><strong>${esc(i.name)}</strong>
+            ${i.tag ? ` <span class="pill">${esc(i.tag)}</span>` : ''}
+            ${i.preorder ? ' <span class="pill">Pre-book</span>' : ''}
+            ${i.hidden ? ' <span class="pill">Hidden on website</span>' : ''}</td>
+          <td>${esc(i.group)}</td>
+          <td class="num">${fmt(i.basePrice)}</td>
+          <td class="num">${i.stock ?? 0} ${(i.stock ?? 0) === 0 ? '<span class="pill low">Out of stock</span>' : ''}</td>
+          <td class="muted">${optionSummary(i)}</td>
+          <td><button class="btn sm" data-item-act="edit" data-id="${esc(i.id)}">Edit</button></td>
+        </tr>`).join('') || '<tr><td colspan="7" class="muted">No items yet. Add your first item.</td></tr>'}
+      </tbody></table>
+    </div>`;
+}
+$('#invSearch').addEventListener('input', renderInventory);
+$('#page-inventory').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-item-act]');
+  if (!b) return;
+  if (b.dataset.itemAct === 'new') { $('#addItemForm').scrollIntoView({ behavior: 'smooth' }); $('#addItemForm [name=name]').focus(); }
+  else openItemModal(b.dataset.id);
+});
+
+const MAX_ITEM_PHOTOS = 4;
+let itemPhotos = [];   // [{ photo, thumb }], first one is the main photo
+
+function subsFor(group) {
+  return catList().find(c => c.name === group)?.subs || [];
+}
+
+function openItemModal(id) {
+  const it = id ? S.items.find(x => x.id === id) : null;
+  itemPhotos = it?.photo ? [{ photo: it.photo, thumb: it.thumb }, ...(it.gallery || []).map(x => ({ ...x }))] : [];
+  const body = openModal(`
+    <h2>${it ? 'Edit item' : 'New item'}</h2>
+    <form id="itemForm" class="item-form">
+      <section class="item-sec">
+        <h4>Basics</h4>
+        <div class="form-grid">
+          <label class="full">Item name<input name="name" required value="${esc(it?.name || '')}" placeholder="e.g. Golden Ball"></label>
+          <label>Category<select name="group">${groupOptions(it?.group)}</select></label>
+          <label>Subcategory<select name="sub"></select></label>
+          <label>Tag<select name="tag">${['', 'New', 'Bestseller'].map(t => `<option value="${t}" ${(it?.tag || '') === t ? 'selected' : ''}>${t || 'None'}</option>`).join('')}</select></label>
+          <label>Picture style<select name="art">${['flat', 'strand', 'cluster'].map(a => `<option ${(it?.art || 'flat') === a ? 'selected' : ''}>${a}</option>`).join('')}</select></label>
+        </div>
+      </section>
+      <section class="item-sec">
+        <h4>Price and stock</h4>
+        <div class="form-grid">
+          <label>Base price (Rs.)<input name="basePrice" type="number" min="0.01" step="0.01" required value="${it?.basePrice ?? ''}"></label>
+          <label>Stock<input name="stock" type="number" min="0" step="1" value="${it?.stock ?? 0}"></label>
+          <label>Pack type<select name="unit">
+            <option value="">Fixed</option>
+            <option value="pc" ${it?.unit === 'pc' ? 'selected' : ''}>Pieces (1 / 3 / 6 / 12)</option>
+            <option value="len" ${it?.unit === 'len' ? 'selected' : ''}>Length (1 / 5 / 10 / 25 m)</option>
+          </select></label>
+          <label class="check"><input type="checkbox" name="preorder" ${it?.preorder ? 'checked' : ''}> Open for pre-booking</label>
+        </div>
+      </section>
+      <section class="item-sec">
+        <h4>Photos <span class="muted">first one is the main photo, up to ${MAX_ITEM_PHOTOS}</span></h4>
+        <div class="photo-strip" id="photoStrip"></div>
+        <label class="btn sm photo-add">+ Add photos<input type="file" id="photoInput" accept="image/*" multiple hidden></label>
+        <div class="form-error" id="photoErr"></div>
+      </section>
+      <section class="item-sec">
+        <h4>Details</h4>
+        <label class="full">Description<textarea name="desc" rows="3">${esc(it?.desc || '')}</textarea></label>
+      </section>
+      <section class="item-sec">${variantBoxHTML(it || {})}</section>
+      <div class="form-error" id="itemErr"></div>
+      <div class="item-actions">
+        <span>${it ? '<button class="btn danger" type="button" id="itemDelete">Delete item</button>' : ''}</span>
+        <span style="display:flex;gap:8px"><button class="btn" type="button" data-close>Cancel</button><button class="btn gold" type="submit">Save item</button></span>
+      </div>
+    </form>`);
+
+  const form = $('#itemForm', body);
+  const subSel = form.querySelector('[name=sub]');
+  const fillSubs = (keep) => {
+    const subs = subsFor(form.group.value);
+    const list = [...subs];
+    if (keep && !list.includes(keep)) list.push(keep);
+    subSel.innerHTML = `<option value="">None</option>` + list.map(x => `<option ${x === keep ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  };
+  fillSubs(it?.sub || '');
+  form.group.addEventListener('change', () => fillSubs(''));
+
+  const drawPhotos = () => {
+    $('#photoStrip', body).innerHTML = itemPhotos.length ? itemPhotos.map((x, i) => `
+      <div class="photo-tile ${i === 0 ? 'is-main' : ''}">
+        <img src="${x.thumb || x.photo}" alt="Photo ${i + 1}">
+        ${i === 0 ? '<span class="photo-badge">Main</span>' : `<button type="button" class="photo-act" data-main="${i}">Make main</button>`}
+        <button type="button" class="photo-x" data-rm="${i}" aria-label="Remove photo ${i + 1}">✕</button>
+      </div>`).join('') : '<p class="muted">No photos yet. Add at least one so the shop shows the real item.</p>';
+  };
+  drawPhotos();
+  $('#photoStrip', body).addEventListener('click', (e) => {
+    const main = e.target.closest('[data-main]');
+    const rm = e.target.closest('[data-rm]');
+    if (main) { const [m] = itemPhotos.splice(+main.dataset.main, 1); itemPhotos.unshift(m); drawPhotos(); }
+    if (rm) { itemPhotos.splice(+rm.dataset.rm, 1); drawPhotos(); }
+  });
+  $('#photoInput', body).addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    const room = MAX_ITEM_PHOTOS - itemPhotos.length;
+    $('#photoErr', body).textContent = files.length > room ? `Only ${Math.max(0, room)} more photo${room === 1 ? '' : 's'} fit (max ${MAX_ITEM_PHOTOS}).` : '';
+    for (const file of files.slice(0, Math.max(0, room))) {
+      try {
+        const photo = await compress(file, 1000, 0.75);
+        const thumb = await compress(file, 300, 0.8);
+        itemPhotos.push({ photo, thumb });
+        drawPhotos();
+      } catch (ex) { $('#photoErr', body).textContent = ex.message; }
+    }
+  });
+
+  form.addEventListener('submit', (e) => saveItem(e, it));
+  $('#itemDelete', body)?.addEventListener('click', () => {
+    if (confirm('Delete this item? Past invoices keep their lines.')) {
+      removeDoc('items', it.id);
+      closeModal();
+      toast('Item deleted');
+    }
+  });
+}
+
+// Compress a photo to a JPEG data URL (for the full photo and the list thumbnail)
+function compress(file, maxSide, quality) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const s = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s);
+      c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read that image.')); };
+    img.src = url;
+  });
+}
+
+// Store photos once: main photo in photo/thumb, the others in gallery. Returns an error text if too big.
+function applyPhotos(obj, list) {
+  delete obj.photos;
+  delete obj.gallery;
+  delete obj.photo;
+  delete obj.thumb;
+  if (list.length) {
+    obj.photo = list[0].photo;
+    obj.thumb = list[0].thumb;
+    if (list.length > 1) obj.gallery = list.slice(1);
+  }
+  const size = JSON.stringify(obj).length;
+  return size > 950000 ? 'These photos are too big to save together. Use smaller photos or fewer of them (about 3 is safe).' : '';
+}
+
+// Save the item. Photos are the list held in itemPhotos (main photo first).
+function saveItem(e, prev) {
+  e.preventDefault();
+  const f = e.target;
+  const err = $('#itemErr');
+  err.textContent = '';
+  const name = f.name.value.trim();
+  const basePrice = Number(f.basePrice.value);
+  if (!name) { err.textContent = 'Enter the item name.'; return; }
+  if (!(basePrice > 0)) { err.textContent = 'Enter a base price above zero.'; return; }
+  const next = {
+    id: prev?.id || uid(),
+    name,
+    group: f.group.value,
+    sub: f.sub.value,
+    basePrice: round2(basePrice),
+    stock: Math.max(0, parseInt(f.stock.value, 10) || 0),
+    unit: f.unit.value || null,
+    art: f.art.value,
+    colors: prev?.colors || ['#B8842E', '#E7C878'],
+    tag: f.tag.value,
+    preorder: f.preorder.checked,
+    desc: f.desc.value.trim()
+  };
+  Object.assign(next, readVariants(f.querySelector('.variant-box')));
+  const photoErr = applyPhotos(next, itemPhotos);
+  if (photoErr) { err.textContent = photoErr; return; }
+  putDoc('items', next);
+  closeModal();
+  toast(prev ? 'Item saved' : 'Item added');
+}
+
+/* ---------- Invoices (history) ---------- */
+function invoiceTable(list, actions) {
+  if (!list.length) return '<p class="muted">No invoices yet.</p>';
+  return `<table>
+    <thead><tr><th>Bill</th><th>Date</th><th>Client</th><th class="num">Total</th><th>Status</th>${actions ? '<th></th>' : ''}</tr></thead>
+    <tbody>${list.map(i => `<tr>
+      <td class="mono">${esc(i.billNo)}</td>
+      <td>${karachiDate(i.createdAt)}</td>
+      <td>${esc(i.client?.name)}<div class="muted mono">${esc(i.client?.phone || '')}</div></td>
+      <td class="num">${fmt(i.total)}</td>
+      <td>${i.sentOn ? `<span class="pill sent">Sent ${karachiDateTime(i.sentOn)}</span>` : '<span class="pill">Not sent</span>'}</td>
+      ${actions ? `<td style="white-space:nowrap">
+        <button class="btn sm" data-inv-act="view" data-id="${esc(i.id)}">View</button>
+        <button class="btn sm gold" data-inv-act="send" data-id="${esc(i.id)}">Send</button>
+        <button class="btn sm danger" data-inv-act="delete" data-id="${esc(i.id)}">Delete</button></td>` : ''}
+    </tr>`).join('')}</tbody></table>`;
+}
+function renderInvoices() {
+  const q = ($('#invoiceSearch').value || '').trim().toLowerCase();
+  const list = S.invoices
+    .filter(i => !q || (String(i.billNo) + ' ' + (i.client?.name || '') + ' ' + (i.client?.phone || '')).toLowerCase().includes(q))
+    .sort(byNewest);
+  $('#invoiceList').innerHTML = `<div class="panel" style="overflow-x:auto">${invoiceTable(list, true)}</div>`;
+}
+$('#invoiceSearch').addEventListener('input', renderInvoices);
+$('#page-invoices').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-inv-act]');
+  if (!b) return;
+  const inv = S.invoices.find(i => i.id === b.dataset.id);
+  if (!inv) return;
+  if (b.dataset.invAct === 'view') openInvoiceView(inv);
+  else if (b.dataset.invAct === 'send') openSendPanel(inv);
+  else if (b.dataset.invAct === 'delete') {
+    if (!confirm(`Delete bill ${inv.billNo}? Its items go back into stock.`)) return;
+    adjustStock(inv.lines, +1);
+    removeDoc('invoices', inv.id);
+    toast('Invoice deleted, stock restored');
+  }
+});
+function openInvoiceView(i) {
+  const body = openModal(`
+    <h2>Bill ${esc(i.billNo)}</h2>
+    <p class="muted">${karachiDate(i.createdAt)} · ${esc(i.client?.name)} · <span class="mono">${esc(i.client?.phone || '')}</span><br>${esc(i.client?.address || '')}</p>
+    <table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+      <tbody>${i.lines.map(l => `<tr><td>${esc(l.name)}${l.variant ? `<div class="muted">${esc(l.variant)}</div>` : ''}</td>
+        <td class="num">${l.qty}</td><td class="num">${fmt(l.rate)}</td><td class="num">${fmt(l.amount)}</td></tr>`).join('')}</tbody></table>
+    <div class="totals">
+      <span>Subtotal ${fmt(i.subtotal)}</span><span>Delivery ${fmt(i.delivery)}</span>
+      <span>Adjustments ${fmt(i.adjustments)}</span><span>Discount ${fmt(i.discount)}</span>
+      <span class="grand">Total ${fmt(i.total)}</span>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="btn" data-close>Close</button>
+      <button class="btn gold" id="viewSend">Send on WhatsApp</button>
+    </div>`);
+  $('#viewSend', body).addEventListener('click', () => openSendPanel(i));
+}
+
+/* ---------- New Invoice ---------- */
+function lineRows() {
+  if (!draft.lines.length) return '<tr><td colspan="5" class="muted">No lines yet. Search items above or quick-add one.</td></tr>';
+  return draft.lines.map((l, i) => `<tr>
+    <td>${esc(l.name)}${l.variant ? `<div class="muted">${esc(l.variant)}</div>` : ''}</td>
+    <td class="num"><input type="number" min="1" step="1" data-line="${i}" data-k="qty" value="${l.qty}" style="width:80px;text-align:right"></td>
+    <td class="num"><input type="number" min="0" step="0.01" data-line="${i}" data-k="rate" value="${l.rate}" style="width:120px;text-align:right"></td>
+    <td class="num" data-amt="${i}">${fmt(l.qty * l.rate)}</td>
+    <td><button class="btn sm danger" data-rm-line="${i}">×</button></td>
+  </tr>`).join('');
+}
+function updateDraftTotals() {
+  const sub = round2(draft.lines.reduce((s, l) => s + l.qty * l.rate, 0));
+  const total = round2(sub + (+draft.delivery || 0) + (+draft.adjustments || 0) - (+draft.discount || 0));
+  $('#draftTotals').innerHTML = `<span>Subtotal ${fmt(sub)}</span><span class="grand">Total ${fmt(total)}</span>`;
+}
+function renderInvoiceNew() {
+  const d = draft;
+  $('#page-invoice-new').innerHTML = `
+    <div class="panel"><h2>Client</h2>
+      <div class="form-grid">
+        <label>Name<input data-cf="name" value="${esc(d.client.name)}"></label>
+        <label>Phone<input data-cf="phone" value="${esc(d.client.phone)}" placeholder="03XX-XXXXXXX"></label>
+        <label class="full">Delivery address<input data-cf="address" value="${esc(d.client.address)}"></label>
+      </div>
+    </div>
+    <div class="panel"><h2>Add items</h2>
+      <div class="toolbar"><input id="pickSearch" type="search" placeholder="Search inventory" aria-label="Search inventory"></div>
+      <div class="results" id="pickResults"></div>
+      <div class="toolbar" style="margin-top:12px">
+        <input id="qaName" placeholder="Quick-add item name">
+        <input id="qaRate" type="number" min="0" step="0.01" placeholder="Rate (Rs.)" style="max-width:160px">
+        <button class="btn" id="qaAdd">Add line</button>
+      </div>
+    </div>
+    <div class="panel"><h2>Lines</h2>
+      <table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th><th></th></tr></thead>
+        <tbody id="lineBody">${lineRows()}</tbody></table>
+    </div>
+    <div class="panel">
+      <div class="form-grid">
+        <label>Delivery charges<input type="number" min="0" step="0.01" data-tf="delivery" value="${d.delivery}"></label>
+        <label>Adjustments<input type="number" step="0.01" data-tf="adjustments" value="${d.adjustments}"></label>
+        <label>Discount<input type="number" min="0" step="0.01" data-tf="discount" value="${d.discount}"></label>
+      </div>
+      <div class="totals" id="draftTotals"></div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+      <button class="btn" id="draftClear">Clear</button>
+      <button class="btn" id="draftSave">Save invoice</button>
+      <button class="btn gold" id="draftSend">Save &amp; send on WhatsApp</button>
+    </div>`;
+  updateDraftTotals();
+}
+$('#page-invoice-new').addEventListener('input', (e) => {
+  const t = e.target;
+  if (t.id === 'pickSearch') {
+    const q = t.value.trim().toLowerCase();
+    const hits = q ? S.items.filter(i => i.name.toLowerCase().includes(q)).slice(0, 6) : [];
+    $('#pickResults').innerHTML = hits.map(i => `<button data-pick="${esc(i.id)}">${esc(i.name)} · ${fmt(i.basePrice)} · stock ${i.stock ?? 0}</button>`).join('');
+  } else if (t.dataset.cf) {
+    draft.client[t.dataset.cf] = t.value;
+  } else if (t.dataset.line !== undefined) {
+    const i = Number(t.dataset.line);
+    draft.lines[i][t.dataset.k] = Number(t.value) || 0;
+    $(`[data-amt="${i}"]`).textContent = fmt(draft.lines[i].qty * draft.lines[i].rate);
+    updateDraftTotals();
+  } else if (t.dataset.tf) {
+    draft[t.dataset.tf] = Number(t.value) || 0;
+    updateDraftTotals();
+  }
+});
+$('#page-invoice-new').addEventListener('click', (e) => {
+  const t = e.target;
+  const pick = t.closest('[data-pick]');
+  const rm = t.closest('[data-rm-line]');
+  if (pick) {
+    const it = S.items.find(x => x.id === pick.dataset.pick);
+    if (it) draft.lines.push({ itemId: it.id, name: it.name, variant: '', qty: 1, rate: it.basePrice });
+    renderInvoiceNew();
+  } else if (rm) {
+    draft.lines.splice(Number(rm.dataset.rmLine), 1);
+    renderInvoiceNew();
+  } else if (t.id === 'qaAdd') {
+    const name = $('#qaName').value.trim();
+    const rate = Number($('#qaRate').value);
+    if (!name) { toast('Enter a name for the quick-add item', true); return; }
+    draft.lines.push({ itemId: null, name, variant: '', qty: 1, rate: rate || 0 });
+    renderInvoiceNew();
+  } else if (t.id === 'draftClear') {
+    draft = freshDraft();
+    renderInvoiceNew();
+  } else if (t.id === 'draftSave' || t.id === 'draftSend') {
+    saveDraft(t.id === 'draftSend');
+  }
+});
+function saveDraft(andSend) {
+  if (!draft.client.name.trim()) { toast('Enter the client name', true); return; }
+  if (!draft.lines.length) { toast('Add at least one line', true); return; }
+  const lines = draft.lines.map(l => ({ itemId: l.itemId, name: l.name, variant: l.variant, qty: l.qty, rate: l.rate, amount: round2(l.qty * l.rate) }));
+  try {
+    const inv = makeInvoice({ client: { ...draft.client }, lines, delivery: draft.delivery, adjustments: draft.adjustments, discount: draft.discount });
+    adjustStock(lines, -1);
+    draft = freshDraft();
+    toast('Invoice ' + inv.billNo + ' saved');
+    if (andSend) openSendPanel(inv);
+    else location.hash = '#invoices';
+    renderInvoiceNew();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* ---------- Bank details ---------- */
+function renderBank() {
+  const acc = S.bank.accounts || [];
+  const edit = acc.find(a => a.id === editBankId) || {};
+  const fields = [
+    ['label', 'Label (e.g. HBL Current)', true],
+    ['title', 'Account title', true],
+    ['bankName', 'Bank name', true],
+    ['accountNo', 'Account number', true],
+    ['iban', 'IBAN', true],
+    ['branch', 'Branch (optional)', false],
+    ['wallet', 'Mobile wallet number, JazzCash or Easypaisa (optional)', false]
+  ];
+  $('#page-bank').innerHTML = `
+    <div class="panel"><h2>Saved accounts</h2>
+      ${acc.length ? `<div style="overflow-x:auto"><table>
+        <thead><tr><th>Label</th><th>Account title</th><th>Bank</th><th>Account no</th><th>IBAN</th><th></th></tr></thead>
+        <tbody>${acc.map(a => `<tr>
+          <td>${esc(a.label)} ${S.bank.defaultId === a.id ? '<span class="pill">Default</span>' : ''}</td>
+          <td>${esc(a.title)}</td><td>${esc(a.bankName)}</td>
+          <td class="mono">${esc(a.accountNo)}</td><td class="mono">${esc(a.iban)}</td>
+          <td style="white-space:nowrap">
+            <button class="btn sm" data-bank-act="copy" data-id="${esc(a.id)}">Copy</button>
+            <button class="btn sm" data-bank-act="edit" data-id="${esc(a.id)}">Edit</button>
+            ${S.bank.defaultId === a.id ? '' : `<button class="btn sm" data-bank-act="default" data-id="${esc(a.id)}">Default</button>`}
+            <button class="btn sm danger" data-bank-act="delete" data-id="${esc(a.id)}">Delete</button>
+          </td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">No bank accounts yet. Add one below. Bills need a bank account to show payment details.</p>'}
+    </div>
+    <div class="panel"><h2>${edit.id ? 'Edit account' : 'Add account'}</h2>
+      <form id="bankForm" class="form-grid">
+        ${fields.map(([k, p, req]) => `<label class="${k === 'label' || k === 'wallet' ? '' : ''}">${esc(p)}<input name="${k}" value="${esc(edit[k] || '')}" ${req ? 'required' : ''}></label>`).join('')}
+        <div class="full" style="display:flex;gap:8px">
+          <button class="btn primary" type="submit">${edit.id ? 'Save changes' : 'Add account'}</button>
+          ${edit.id ? '<button class="btn" type="button" id="bankCancel">Cancel</button>' : ''}
+        </div>
+      </form>
+    </div>`;
+}
+$('#page-bank').addEventListener('submit', (e) => {
+  if (e.target.id !== 'bankForm') return;
+  e.preventDefault();
+  const f = e.target;
+  const data = {};
+  ['label', 'title', 'bankName', 'accountNo', 'iban', 'branch', 'wallet'].forEach(k => { data[k] = f[k].value.trim(); });
+  if (!data.label || !data.title || !data.bankName || !data.accountNo || !data.iban) { toast('Fill in the required bank fields', true); return; }
+  const accounts = S.bank.accounts || [];
+  if (editBankId) {
+    S.bank.accounts = accounts.map(a => a.id === editBankId ? { ...a, ...data } : a);
+    editBankId = '';
+  } else {
+    const acc = { id: uid(), ...data };
+    S.bank.accounts = [...accounts, acc];
+    if (!S.bank.defaultId) S.bank.defaultId = acc.id;
+  }
+  saveBank();
+  toast('Bank details saved');
+  renderBank();
+});
+$('#page-bank').addEventListener('click', (e) => {
+  if (e.target.id === 'bankCancel') { editBankId = ''; renderBank(); return; }
+  const b = e.target.closest('[data-bank-act]');
+  if (!b) return;
+  const id = b.dataset.id;
+  const acc = S.bank.accounts.find(a => a.id === id);
+  if (!acc) return;
+  switch (b.dataset.bankAct) {
+    case 'copy': {
+      const block = `Account title: ${acc.title}\nBank: ${acc.bankName}\nAccount no: ${acc.accountNo}\nIBAN: ${acc.iban}`;
+      navigator.clipboard?.writeText(block).then(() => toast('Bank details copied'), () => toast('Could not copy', true));
+      break;
+    }
+    case 'edit': editBankId = id; renderBank(); break;
+    case 'default': S.bank.defaultId = id; saveBank(); renderBank(); break;
+    case 'delete':
+      if (!confirm(`Delete ${acc.label}?`)) return;
+      S.bank.accounts = S.bank.accounts.filter(a => a.id !== id);
+      if (S.bank.defaultId === id) S.bank.defaultId = S.bank.accounts[0]?.id || '';
+      saveBank();
+      renderBank();
+      break;
+  }
+});
+
+/* ---------- Send bill to client on WhatsApp ---------- */
+// 03XX-XXXXXXX, +923XX..., 923XX... -> 923XXXXXXXXX (12 digits, no +)
+function normalizePhone(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 11 && d.startsWith('0')) d = '92' + d.slice(1);
+  else if (d.length === 10 && d.startsWith('3')) d = '92' + d;
+  return d.length === 12 && d.startsWith('92') ? d : null;
+}
+function buildMessage(inv, acc) {
+  const a = acc || {};
+  return [
+    `Assalam o Alaikum ${inv.client?.name || ''},`,
+    'Thank you for ordering from JSK Creation.',
+    `Your bill no. ${inv.billNo} for Rs.${Number(inv.total).toFixed(2)} is attached.`,
+    `Website: ${SITE_URL}`,
+    '',
+    'Bank Details:',
+    `Account title: ${a.title || ''}`,
+    `Bank: ${a.bankName || ''}`,
+    `Account no: ${a.accountNo || ''}`,
+    `IBAN: ${a.iban || ''}`,
+    'Please send the payment screenshot after transfer. Thank you!'
+  ].join('\n');
+}
+function loadJsPdf() {
+  if (window.jspdf) return Promise.resolve(window.jspdf.jsPDF);
+  jsPdfPromise ||= new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = JSPDF_URL;
+    s.onload = () => resolve(window.jspdf.jsPDF);
+    s.onerror = () => reject(new Error('Could not load the PDF library. Check the internet connection.'));
+    document.head.appendChild(s);
+  });
+  return jsPdfPromise;
+}
+function buildPdf(JsPDF, inv, acc) {
+  const doc = new JsPDF({ unit: 'pt', format: 'a4' });
+  const money = n => 'Rs.' + Number(n || 0).toFixed(2);
+  let y = 50;
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(20); doc.text('JSK Creation', 40, y);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(SITE_URL, 40, y + 16);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.text(`Bill No: ${inv.billNo}`, 555, y, { align: 'right' });
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.text(`Date: ${karachiDate(inv.createdAt)}`, 555, y + 16, { align: 'right' });
+  y += 56;
+  doc.text(`Client: ${inv.client?.name || ''}`, 40, y);
+  doc.text(`Phone: ${inv.client?.phone || ''}`, 40, y + 14);
+  const addr = doc.splitTextToSize(`Address: ${inv.client?.address || ''}`, 300);
+  doc.text(addr, 40, y + 28);
+  y += 28 + addr.length * 12 + 14;
+
+  const col = { item: 40, variant: 200, qty: 350, rate: 430, amt: 555 };
+  doc.setFont('helvetica', 'bold');
+  doc.text('Item', col.item, y);
+  doc.text('Variant', col.variant, y);
+  doc.text('Qty', col.qty, y, { align: 'right' });
+  doc.text('Rate', col.rate, y, { align: 'right' });
+  doc.text('Amount', col.amt, y, { align: 'right' });
+  y += 6; doc.line(40, y, 555, y); y += 14;
+  doc.setFont('helvetica', 'normal');
+  inv.lines.forEach(l => {
+    doc.text(String(l.name).slice(0, 34), col.item, y);
+    doc.text(String(l.variant || '').slice(0, 26), col.variant, y);
+    doc.text(String(l.qty), col.qty, y, { align: 'right' });
+    doc.text(money(l.rate), col.rate, y, { align: 'right' });
+    doc.text(money(l.amount), col.amt, y, { align: 'right' });
+    y += 16;
+  });
+  y += 6; doc.line(40, y, 555, y); y += 16;
+  const row = (label, val, bold) => {
+    doc.setFont('helvetica', bold ? 'bold' : 'normal');
+    doc.text(label, 430, y, { align: 'right' });
+    doc.text(money(val), 555, y, { align: 'right' });
+    y += 16;
+  };
+  row('Subtotal', inv.subtotal);
+  row('Delivery', inv.delivery);
+  row('Adjustments', inv.adjustments);
+  row('Discount (deducted)', inv.discount);
+  row('Total', inv.total, true);
+  y += 14;
+  doc.setFont('helvetica', 'bold'); doc.text('Bank Details', 40, y); y += 14;
+  doc.setFont('helvetica', 'normal');
+  [['Account title', acc.title], ['Bank', acc.bankName], ['Account no', acc.accountNo], ['IBAN', acc.iban], ['Wallet', acc.wallet]]
+    .forEach(([k, v]) => { if (v) { doc.text(`${k}: ${v}`, 40, y); y += 14; } });
+  return doc;
+}
+function markSent(inv) {
+  const cur = S.invoices.find(i => i.id === inv.id) || inv;
+  putDoc('invoices', { ...cur, sentOn: new Date().toISOString() });
+}
+
+function openSendPanel(inv) {
+  const accounts = S.bank.accounts || [];
+  const def = accounts.find(a => a.id === S.bank.defaultId) || accounts[0];
+  const body = openModal(`
+    <h2>Send bill ${esc(inv.billNo)} on WhatsApp</h2>
+    <form id="sendForm" class="form-grid">
+      <label class="full">Client WhatsApp number<input name="phone" value="${esc(inv.client?.phone || '')}" required placeholder="03XX-XXXXXXX"></label>
+      <label class="full">Bank account<select name="acct">
+        ${accounts.length ? accounts.map(a => `<option value="${esc(a.id)}" ${def && a.id === def.id ? 'selected' : ''}>${esc(a.label)}</option>`).join('') : '<option value="">No bank account saved</option>'}
+      </select></label>
+      <label class="full">Message (you can edit it)<textarea name="msg" rows="9"></textarea></label>
+      <div class="form-error full" id="sendErr">${accounts.length ? '' : 'Add a bank account under Bank Details first, or the message will have no bank details.'}</div>
+      <div class="full" style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn" type="button" data-close>Cancel</button>
+        <button class="btn gold" type="submit">Send on WhatsApp</button>
+      </div>
+    </form>`);
+  const form = $('#sendForm', body);
+  const fillMsg = () => {
+    const acc = accounts.find(a => a.id === form.acct.value) || def;
+    form.msg.value = buildMessage(inv, acc);
+  };
+  form.acct.addEventListener('change', fillMsg);
+  fillMsg();
+  form.addEventListener('submit', (e) => sendBill(e, inv, accounts));
+}
+
+async function sendBill(e, inv, accounts) {
+  e.preventDefault();
+  const f = e.target;
+  const err = $('#sendErr');
+  err.textContent = '';
+  const num = normalizePhone(f.phone.value);
+  if (!num) { err.textContent = 'Enter a valid Pakistani number, for example 03XX-XXXXXXX.'; return; }
+  const acc = accounts.find(a => a.id === f.acct.value) || accounts[0] || {};
+  const msg = f.msg.value;
+  const btn = f.querySelector('[type=submit]');
+  btn.disabled = true;
+  btn.textContent = 'Preparing PDF…';
+  try {
+    const JsPDF = await loadJsPdf();
+    const doc = buildPdf(JsPDF, inv, acc);
+    const name = `JSK-Bill-${inv.billNo}.pdf`;
+    const file = new File([doc.output('blob')], name, { type: 'application/pdf' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      // Phones: the share sheet attaches the PDF; the user picks WhatsApp and the client's chat
+      await navigator.share({ files: [file], text: msg });
+    } else {
+      // Desktop: download the PDF, open the chat, and ask the user to attach it
+      doc.save(name);
+      window.open(`https://wa.me/${num}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener');
+      toast('PDF downloaded. Attach it in the WhatsApp chat with the 📎 button.');
+    }
+    markSent(inv);
+    closeModal();
+  } catch (ex) {
+    if (ex?.name !== 'AbortError') err.textContent = 'Could not send: ' + ex.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Send on WhatsApp';
+  }
+}
+
+/* ---------- Categories ---------- */
+function catList() {
+  return S.store.categories?.length ? S.store.categories : DEFAULT_CATS.map(name => ({ name }));
+}
+function groupOptions(current) {
+  const names = catList().map(c => c.name);
+  if (current && !names.includes(current)) names.push(current);
+  return names.map(n => `<option ${current === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+}
+function saveStore() {
+  S.store.categories = catList().map(c => ({ ...c }));
+  try { localStorage.setItem(KEY.store, JSON.stringify(S.store)); }
+  catch (err) { toast('Could not save on this device: ' + err.message, true); }
+  if (db) fsLib.setDoc(fsLib.doc(db, 'settings', 'store'), clean(S.store)).catch(err => toast('Sync failed: ' + err.message, true));
+  renderLive();
+}
+function renderCategories() {
+  const cats = catList();
+  const rows = cats.map((c, i) => {
+    const count = S.items.filter(it => it.group === c.name).length;
+    return `<tr>
+      <td><input value="${esc(c.name)}" data-cat-rename="${i}" aria-label="Category name"></td>
+      <td><input value="${esc((c.subs || []).join(', '))}" data-cat-subs="${i}" placeholder="e.g. Golden Ball, Moti (Pearls)" aria-label="Sub-categories" style="min-width:240px"></td>
+      <td>${c.photo ? `<img class="cat-thumb-admin" src="${c.photo}" alt="">` : '<span class="muted">No photo</span>'}
+        <input type="file" accept="image/*" data-cat-photo="${i}" style="max-width:220px">
+        ${c.photo ? `<button class="btn sm" data-cat-photo-del="${i}">Remove photo</button>` : ''}</td>
+      <td class="num">${count}</td>
+      <td><input type="checkbox" data-cat-feature="${i}" ${c.feature ? 'checked' : ''} aria-label="Show as banner"></td>
+      <td class="right" style="white-space:nowrap">
+        <button class="btn sm" data-cat-move="${i}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
+        <button class="btn sm" data-cat-move="${i}" data-dir="1" ${i === cats.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
+        <button class="btn sm danger" data-cat-del="${i}">Delete</button>
+      </td></tr>`;
+  }).join('');
+  $('#page-categories').innerHTML = `
+    <div class="panel">
+      <h2>Categories</h2>
+      <p class="muted">These names appear in the shop menu, the shop filter and the item form, in the order shown here. Renaming a category moves its products with it. A category must be empty before it can be deleted.</p>
+      <form id="catAddForm" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+        <input name="name" placeholder="New category name" required maxlength="60" style="max-width:320px">
+        <button class="btn primary" type="submit">Add category</button>
+        <span class="form-error" id="catErr"></span>
+      </form>
+      <table><thead><tr><th>Name</th><th>Sub-categories (comma separated)</th><th>Photo</th><th class="num">Products</th><th>Banner</th><th></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="muted">No categories yet.</td></tr>'}</tbody></table>
+    </div>`;
+}
+$('#page-categories').addEventListener('submit', (e) => {
+  if (e.target.id !== 'catAddForm') return;
+  e.preventDefault();
+  const name = e.target.name.value.trim();
+  const err = $('#catErr');
+  err.textContent = '';
+  if (!name) return;
+  if (catList().some(c => c.name.toLowerCase() === name.toLowerCase())) { err.textContent = 'That category already exists.'; return; }
+  S.store.categories = [...catList(), { name }];
+  saveStore();
+  e.target.reset();
+  toast('Category added');
+});
+$('#page-categories').addEventListener('change', (e) => {
+  if (e.target.dataset.catSubs !== undefined) {
+    const idx = Number(e.target.dataset.catSubs);
+    const cats = catList();
+    cats[idx] = { ...cats[idx], subs: e.target.value.split(',').map(x => x.trim()).filter(Boolean) };
+    S.store.categories = cats;
+    saveStore();
+    toast('Sub-categories saved');
+    return;
+  }
+  if (e.target.dataset.catFeature !== undefined) {
+    const idx = Number(e.target.dataset.catFeature);
+    const cats = catList();
+    const chosen = cats.filter((c, j) => j !== idx && c.feature).length;
+    if (e.target.checked && chosen >= 2) {
+      e.target.checked = false;
+      toast('Only two categories can be shown as banners. Untick one first.', true);
+      return;
+    }
+    cats[idx] = { ...cats[idx], feature: e.target.checked };
+    S.store.categories = cats;
+    saveStore();
+    return;
+  }
+  if (e.target.dataset.catPhoto !== undefined) {
+    const idx = Number(e.target.dataset.catPhoto);
+    const file = e.target.files[0];
+    if (!file) return;
+    compress(file, 480, 0.8).then(dataUrl => {
+      const cats = catList();
+      cats[idx] = { ...cats[idx], photo: dataUrl };
+      S.store.categories = cats;
+      saveStore();
+      toast('Photo saved');
+    }).catch(err => toast(err.message, true));
+    return;
+  }
+  const i = e.target.dataset.catRename;
+  if (i === undefined) return;
+  const cats = catList();
+  const oldName = cats[i].name;
+  const newName = e.target.value.trim();
+  if (!newName || newName === oldName) { e.target.value = oldName; return; }
+  if (cats.some((c, j) => j !== Number(i) && c.name.toLowerCase() === newName.toLowerCase())) {
+    toast('That category already exists.', true); e.target.value = oldName; return;
+  }
+  const affected = S.items.filter(it => it.group === oldName);
+  affected.forEach(it => putDoc('items', { ...it, group: newName }));
+  cats[i] = { ...cats[i], name: newName };
+  S.store.categories = cats;
+  saveStore();
+  toast(`Renamed to ${newName}${affected.length ? ` (${affected.length} products moved)` : ''}`);
+});
+$('#page-categories').addEventListener('click', (e) => {
+  const mv = e.target.closest('[data-cat-move]');
+  const del = e.target.closest('[data-cat-del]');
+  const pdel = e.target.closest('[data-cat-photo-del]');
+  const cats = catList();
+  if (pdel) {
+    const idx = Number(pdel.dataset.catPhotoDel);
+    const { photo, ...rest } = cats[idx];
+    cats[idx] = rest;
+    S.store.categories = cats;
+    saveStore();
+    toast('Photo removed');
+    return;
+  }
+  if (mv) {
+    const i = Number(mv.dataset.catMove), j = i + Number(mv.dataset.dir);
+    if (j < 0 || j >= cats.length) return;
+    [cats[i], cats[j]] = [cats[j], cats[i]];
+    S.store.categories = cats;
+    saveStore();
+    return;
+  }
+  if (del) {
+    const i = Number(del.dataset.catDel);
+    const count = S.items.filter(it => it.group === cats[i].name).length;
+    if (count) { toast(`Move or rename the ${count} product(s) in this category first.`, true); return; }
+    if (!confirm(`Delete the category "${cats[i].name}"?`)) return;
+    cats.splice(i, 1);
+    S.store.categories = cats;
+    saveStore();
+    toast('Category deleted');
+  }
+});
+
+/* ---------- Settings / data ---------- */
+function renderData() {
+  $('#page-data').innerHTML = `
+    <div class="panel">
+      <h2>Import old backup</h2>
+      <p class="muted">Choose the JSON backup from the old warehouse. Items go under "Indian Material" (you can rename it later in Categories), and all old invoices come in with their bill numbers and dates. Items not on the website come in hidden. Stock is not changed by the invoices, since the backup stock already reflects them.</p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <input type="file" id="importFile" accept=".json,application/json" style="max-width:320px">
+        <button class="btn primary" id="importBtn" type="button">Import items and invoices</button>
+        <span class="muted" id="importMsg"></span>
+      </div>
+    </div>
+    <div class="panel"><h2>Pre-booking</h2>
+      <p class="muted">When pre-booking is off, the pre-booking section, its menu link and the pre-booking filter are hidden on the storefront. Items keep their own pre-book setting, so turning it back on restores them.</p>
+      <label class="check"><input type="checkbox" id="prebookToggle" ${S.store.prebooking ? 'checked' : ''}> <strong>Pre-booking is ${S.store.prebooking ? 'ON' : 'OFF'}</strong></label>
+    </div>
+    <div class="panel"><h2>Change password</h2>
+      <form id="passForm" class="form-grid">
+        <label>New password<input type="password" name="p1" minlength="6" required></label>
+        <label>Confirm<input type="password" name="p2" minlength="6" required></label>
+        <div class="full" style="display:flex;gap:10px;align-items:center">
+          <button class="btn primary" type="submit">Update password</button>
+          <span class="form-error" id="passErr"></span>
+        </div>
+      </form>
+    </div>
+    <div class="panel"><h2>Export</h2>
+      <p class="muted">Download a spreadsheet (CSV) or a full backup of everything in this app.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" data-export="invoices">Invoices (CSV)</button>
+        <button class="btn" data-export="items">Inventory (CSV)</button>
+        <button class="btn" data-export="backup">Full backup (JSON)</button>
+      </div>
+    </div>`;
+}
+$('#page-data').addEventListener('submit', async (e) => {
+  if (e.target.id !== 'passForm') return;
+  e.preventDefault();
+  const f = e.target;
+  const err = $('#passErr');
+  err.textContent = '';
+  if (f.p1.value !== f.p2.value) { err.textContent = 'Passwords do not match.'; return; }
+  if (f.p1.value.length < 6) { err.textContent = 'Use at least 6 characters.'; return; }
+  localStorage.setItem(KEY.pass, await sha256(f.p1.value));
+  f.reset();
+  toast('Password updated');
+});
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const csvCell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+const toCsv = rows => rows.map(r => r.map(csvCell).join(',')).join('\n');
+$('#page-data').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-export]');
+  if (!b) return;
+  const stamp = karachiDate(new Date().toISOString());
+  if (b.dataset.export === 'invoices') {
+    const rows = [['Bill', 'Date', 'Client', 'Phone', 'Subtotal', 'Delivery', 'Adjustments', 'Discount', 'Total', 'Sent']];
+    S.invoices.slice().sort(byNewest).forEach(i => rows.push([i.billNo, karachiDate(i.createdAt), i.client?.name, i.client?.phone, i.subtotal, i.delivery, i.adjustments, i.discount, i.total, i.sentOn ? karachiDateTime(i.sentOn) : '']));
+    download(`jsk-invoices-${stamp}.csv`, toCsv(rows), 'text/csv');
+  } else if (b.dataset.export === 'items') {
+    const rows = [['Name', 'Group', 'Sub-item', 'Base price', 'Stock', 'Tag', 'Pre-book']];
+    S.items.forEach(i => rows.push([i.name, i.group, i.sub, i.basePrice, i.stock, i.tag, i.preorder ? 'yes' : 'no']));
+    download(`jsk-inventory-${stamp}.csv`, toCsv(rows), 'text/csv');
+  } else {
+    download(`jsk-backup-${stamp}.json`, JSON.stringify({ exportedAt: new Date().toISOString(), items: S.items, orders: S.orders, invoices: S.invoices, bank: S.bank }, null, 2), 'application/json');
+  }
+});
+
+$('#page-data').addEventListener('change', (e) => {
+  if (e.target.id !== 'prebookToggle') return;
+  S.store.prebooking = e.target.checked;
+  saveStore();
+  toast(e.target.checked ? 'Pre-booking is on' : 'Pre-booking is off');
+});
+
+/* ---------- Global wiring ---------- */
+$('#modalClose').addEventListener('click', closeModal);
+$('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+
+// Boot
+if (CLOUD_ON) {
+  try {
+    await loadCloudLibs();
+    // Opens the app when someone is signed in, shows the sign-in form otherwise
+    authLib.onAuthStateChanged(auth, user => { if (user) startApp(); else showLock(); });
+  } catch (ex) {
+    showLock();
+    $('#authError').textContent = 'Could not connect to Firebase: ' + ex.message;
+  }
+} else {
+  if (isAuthed()) startApp(); else showLock();
+}
+
+
+/* ---------- Add New Item (always-visible form on the Inventory page) ---------- */
+let newPhotos = [];
+const MAX_NEW_PHOTOS = 4;
+function fillNewSub(keep) {
+  const f = $('#addItemForm');
+  const list = [...subsFor(f.group.value)];
+  if (keep && !list.includes(keep)) list.push(keep);
+  f.sub.innerHTML = '<option value="">None</option>' + list.map(x => `<option ${x === keep ? 'selected' : ''}>${esc(x)}</option>`).join('');
+}
+function refreshNewFormGroups() {
+  const f = $('#addItemForm');
+  if (!f) return;
+  const cur = f.group.value;
+  f.group.innerHTML = groupOptions(cur || catList()[0]?.name);
+  fillNewSub(f.sub.value);
+}
+function drawNewPhotos() {
+  $('#niPreview').innerHTML = newPhotos.map((x, i) => `
+    <div class="add-pic">
+      <img src="${x.thumb || x.photo}" alt="Photo ${i + 1}">
+      ${i === 0 ? '<span class="photo-badge">Main</span>' : ''}
+      <button type="button" data-new-rm="${i}" aria-label="Remove photo ${i + 1}">✕</button>
+    </div>`).join('');
+}
+(function wireAddForm() {
+  const f = $('#addItemForm');
+  if (!f) return;
+  refreshNewFormGroups();
+  f.group.addEventListener('change', () => fillNewSub(''));
+  $('#niPreview').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-new-rm]');
+    if (!b) return;
+    newPhotos.splice(+b.dataset.newRm, 1);
+    drawNewPhotos();
+  });
+  $('#niPhotos').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    const room = MAX_NEW_PHOTOS - newPhotos.length;
+    $('#niPhotoErr').textContent = files.length > room ? `Only ${Math.max(0, room)} more photo${room === 1 ? '' : 's'} fit (max ${MAX_NEW_PHOTOS}).` : '';
+    for (const file of files.slice(0, Math.max(0, room))) {
+      try {
+        const photo = await compress(file, 1000, 0.75);
+        const thumb = await compress(file, 300, 0.8);
+        newPhotos.push({ photo, thumb });
+        drawNewPhotos();
+      } catch (ex) { $('#niPhotoErr').textContent = ex.message; }
+    }
+  });
+  f.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const err = $('#niErr');
+    err.textContent = '';
+    const name = f.name.value.trim();
+    const basePrice = Number(f.basePrice.value);
+    if (!name) { err.textContent = 'Enter the item name.'; return; }
+    if (!(basePrice > 0)) { err.textContent = 'Enter a base price above zero.'; return; }
+    const item = {
+      id: uid(),
+      name,
+      group: f.group.value,
+      sub: f.sub.value,
+      basePrice: round2(basePrice),
+      stock: Math.max(0, parseInt(f.stock.value, 10) || 0),
+      unit: f.unit.value || null,
+      art: f.art.value,
+      colors: ['#B8842E', '#E7C878'],
+      tag: f.tag.value,
+      preorder: f.preorder.checked,
+      desc: f.desc.value.trim(),
+      ...readVariants(document.querySelector('#addItemForm .variant-box'))
+    };
+    const photoErr = applyPhotos(item, newPhotos);
+    if (photoErr) { err.textContent = photoErr; return; }
+    putDoc('items', item);
+    f.reset();
+    newPhotos = [];
+    drawNewPhotos();
+    resetVariants();
+    refreshNewFormGroups();
+    toast('Item added');
+  });
+})();
+
+/* ---------- Variants (pack, size, colour; each with its own price and stock). Used by Add New Item and Edit Item ---------- */
+const VAR_PH = { pack: 'Pack, e.g. 3 Pc', size: 'Size, e.g. Medium', color: 'Colour name, e.g. Green' };
+const VAR_LABEL = { pack: 'Pack', size: 'Size', color: 'Colour' };
+const VAR_TITLE = { pack: 'Pack options', size: 'Size options', color: 'Colour options' };
+const VAR_HINT = { pack: 'e.g. 1 Pc, 3 Pc, 6 Pc', size: 'e.g. Small, Medium, 6mm', color: 'e.g. Green, Rani pink' };
+const VAR_ADD = { pack: '+ Add pack', size: '+ Add size', color: '+ Add colour' };
+function varRowHTML(kind, o = {}) {
+  const pic = kind !== 'color' ? '' : `<button type="button" class="var-photo${o.thumb ? ' has-photo' : ''}" data-vphoto title="Choose a photo for this colour">
+      ${o.thumb ? `<img src="${o.thumb}" alt="">` : '<span class="var-photo-empty">+<small>Choose</small></span>'}</button>`;
+  const qty = kind === 'pack' ? '' : `<label class="var-field"><span>Pcs</span><input type="number" min="0" class="v-qty" value="${o.qty != null ? o.qty : ''}" placeholder="—" title="Pieces in stock (blank = not tracked)"></label>`;
+  return `<div class="var-row" data-vrow="${kind}" ${o.thumb ? `data-thumb="${esc(o.thumb)}"` : ''}>
+    ${pic}
+    <label class="var-field var-name"><span>${VAR_LABEL[kind]}</span><input class="v-label" value="${esc(o.label || '')}" placeholder="${VAR_PH[kind]}"></label>
+    <label class="var-field"><span>Price (PKR)</span><input type="number" min="0" class="v-price" value="${o.price > 0 ? o.price : ''}" placeholder="Item price"></label>
+    ${qty}
+    <button type="button" class="var-x" data-vrm aria-label="Remove option" title="Remove">✕</button>
+  </div>`;
+}
+function variantBoxHTML(v = {}) {
+  const lists = { pack: v.packOptions || [], size: v.sizeOptions || [], color: v.colorOptions || [] };
+  const kinds = ['pack', 'size', 'color'];
+  return `<div class="variant-box">
+    <div class="var-head"><strong>Variants</strong> <span class="muted">Optional. Add only the ones this item needs. For a colour, choose its picture from the item photos.</span></div>
+    <div class="var-choose">${kinds.map(k => `<button type="button" class="btn sm" data-vadd="${k}" ${lists[k].length ? 'hidden' : ''}>${VAR_ADD[k]}</button>`).join('')}</div>
+    ${kinds.map(k => `<section class="var-panel" data-vblock="${k}" ${lists[k].length ? '' : 'hidden'}>
+      <h4>${VAR_TITLE[k]}</h4><p class="muted">${VAR_HINT[k]}</p>
+      <div class="var-rows">${lists[k].map(o => varRowHTML(k, o)).join('')}</div>
+      <button type="button" class="var-add" data-vadd-row="${k}">${VAR_ADD[k]}</button>
+    </section>`).join('')}
+  </div>`;
+}
+function refreshVarBlocks(box) {
+  box = box || document.querySelector('#addItemForm .variant-box');
+  if (!box) return;
+  ['pack', 'size', 'color'].forEach(k => {
+    const block = box.querySelector(`[data-vblock="${k}"]`);
+    const has = block.querySelectorAll('.var-row').length > 0;
+    block.hidden = !has;
+    box.querySelector(`[data-vadd="${k}"]`).hidden = has;
+  });
+}
+function readVariants(box) {
+  box = box || document.querySelector('#addItemForm .variant-box');
+  const out = {};
+  if (!box) return out;
+  const read = (kind) => Array.from(box.querySelectorAll(`[data-vblock="${kind}"] .var-row`)).map(r => {
+    const label = r.querySelector('.v-label').value.trim();
+    if (!label) return null;
+    const o = { label, price: Math.max(0, Number(r.querySelector('.v-price').value) || 0) };
+    const q = r.querySelector('.v-qty');
+    if (q && q.value.trim() !== '') o.qty = Math.max(0, Math.floor(Number(q.value) || 0));
+    if (kind === 'color' && r.dataset.thumb) o.thumb = r.dataset.thumb;
+    return o;
+  }).filter(Boolean);
+  const pack = read('pack'), size = read('size'), color = read('color');
+  if (pack.length) out.packOptions = pack;
+  if (size.length) out.sizeOptions = size;
+  if (color.length) out.colorOptions = color;
+  return out;
+}
+function resetVariants() {
+  const box = document.querySelector('#addItemForm .variant-box');
+  if (!box) return;
+  box.querySelectorAll('.var-row').forEach(r => r.remove());
+  box.querySelectorAll('.var-picker').forEach(p => p.remove());
+  refreshVarBlocks(box);
+}
+// one delegated handler for every variant box (Add New Item and Edit Item)
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  const box = t.closest && t.closest('.variant-box');
+  if (!box) return;
+  const form = box.closest('form');
+  const photos = form && form.id === 'itemForm' ? itemPhotos : newPhotos;
+  const add = t.closest('[data-vadd]');
+  if (add) {
+    const k = add.dataset.vadd;
+    box.querySelector(`[data-vblock="${k}"] .var-rows`).insertAdjacentHTML('beforeend', varRowHTML(k));
+    refreshVarBlocks(box);
+    return;
+  }
+  const addRow = t.closest('[data-vadd-row]');
+  if (addRow) {
+    const k = addRow.dataset.vaddRow;
+    box.querySelector(`[data-vblock="${k}"] .var-rows`).insertAdjacentHTML('beforeend', varRowHTML(k));
+    return;
+  }
+  const rm = t.closest('[data-vrm]');
+  if (rm) {
+    const row = rm.closest('.var-row');
+    const next = row.nextElementSibling;
+    if (next && next.classList.contains('var-picker')) next.remove();
+    row.remove();
+    refreshVarBlocks(box);
+    return;
+  }
+  const photo = t.closest('[data-vphoto]');
+  if (photo) {
+    const row = photo.closest('.var-row');
+    const open = row.nextElementSibling && row.nextElementSibling.classList.contains('var-picker');
+    box.querySelectorAll('.var-picker').forEach(p => p.remove());
+    if (open) return;
+    if (!photos.length) { toast('Add the item photos first, then choose the colour photo.', true); return; }
+    row.insertAdjacentHTML('afterend', `<div class="var-picker">${photos.map((x, i) => `<button type="button" data-vpick="${i}" aria-label="Use photo ${i + 1}"><img src="${x.thumb || x.photo}" alt=""></button>`).join('')}</div>`);
+    return;
+  }
+  const pick = t.closest('[data-vpick]');
+  if (pick) {
+    const row = pick.closest('.var-picker').previousElementSibling;
+    const thumb = photos[+pick.dataset.vpick].thumb;
+    row.dataset.thumb = thumb;
+    row.querySelector('[data-vphoto]').outerHTML = `<button type="button" class="var-photo has-photo" data-vphoto title="Choose a photo for this colour"><img src="${thumb}" alt=""></button>`;
+    pick.closest('.var-picker').remove();
+  }
+});
+
+
+/* ---------- Import the old warehouse backup (items) ---------- */
+// Make a smaller JPEG copy of a photo (keeps the browser storage and the database record small)
+function shrinkSrc(src, max, quality) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(src);
+    img.src = src;
+  });
+}
+/* Turns the spreadsheet-style invoice file (sheets "Invoices" and "Invoice lines") into the old backup invoice shape. */
+function sheetToInvoices(data) {
+  const linesBy = {};
+  for (const r of (Array.isArray(data['Invoice lines']) ? data['Invoice lines'] : [])) {
+    const no = String(r['Invoice No'] || '');
+    (linesBy[no] = linesBy[no] || []).push({
+      itemId: null,
+      name: r['Item'] || '',
+      variant: r['Pack / colour / size'] || '',
+      qty: Number(r['Qty']) || 0,
+      price: Number(r['Unit price (PKR)']) || 0,
+      amount: Number(r['Amount (PKR)']) || 0
+    });
+  }
+  return (data['Invoices'] || []).filter(r => r && r['Invoice No']).map(r => {
+    const no = String(r['Invoice No']);
+    const disc = Number(r['Discount (PKR)']) || 0;
+    return {
+      id: no,
+      invoiceNo: no,
+      date: String(r['Date'] || '').slice(0, 10),
+      clientName: r['Client'] || '',
+      phone: r['Phone'] || '',
+      address: r['Address'] || '',
+      lines: linesBy[no] || [],
+      deliveryCharges: Number(r['Delivery (PKR)']) || 0,
+      adjustType: disc ? 'discount' : null,
+      adjustAmount: disc,
+      subtotal: Number(r['Subtotal (PKR)']) || 0,
+      total: Number(r['Total (PKR)']) || 0
+    };
+  });
+}
+async function importBackup(file) {
+  const msg = $('#importMsg');
+  const CAT = 'Indian Material';
+  let data;
+  try { data = JSON.parse(await file.text()); }
+  catch { msg.textContent = 'That file could not be read. Choose the .json backup.'; return; }
+  const sheet = !!data && !Array.isArray(data.items) && Array.isArray(data.Invoices);
+  if (!data || (!Array.isArray(data.items) && !sheet)) { msg.textContent = 'This is not an old warehouse backup or an invoice file.'; return; }
+  const oldItems = sheet ? [] : data.items;
+  const oldInvoices = sheet ? sheetToInvoices(data) : (Array.isArray(data.invoices) ? data.invoices : []);
+  if (!sheet && !catList().some(c => c.name === CAT)) {
+    S.store.categories = [...catList(), { name: CAT }];
+    saveStore();
+  }
+  let added = 0, hidden = 0, skipped = 0, failed = 0, firstErr = '';
+  const list = oldItems.filter(o => o && o.name && Number(o.price) > 0);
+  msg.textContent = `Importing ${list.length} items…`;
+  for (const o of oldItems) {
+    const price = Number(o.price);
+    if (!o.name || !(price > 0)) { skipped++; continue; }
+    const isHidden = o.showWeb !== true;
+    const photo = typeof o.img === 'string' && o.img.startsWith('data:') ? o.img : null;
+    const item = {
+      id: 'old-' + o.id,
+      name: String(o.name).trim(),
+      group: CAT,
+      sub: '',
+      basePrice: round2(price),
+      stock: Math.max(0, Math.floor(Number(o.qty) || 0)),
+      unit: null,
+      sizes: false,
+      art: 'flat',
+      colors: [o.color || '#B8842E', '#E7C878'],
+      tag: o.newTag ? 'New' : '',
+      preorder: false,
+      desc: o.desc || '',
+      hidden: isHidden
+    };
+    const colours = (o.colorOptions || []).filter(c => c && c.name).map(c => ({ label: String(c.name), price: round2(price) }));
+    if (colours.length) item.colorOptions = colours;
+    if (photo) { item.photo = await shrinkSrc(photo, 600, 0.72); item.thumb = await shrinkSrc(photo, 300, 0.72); }
+    if (db) {
+      // Cloud: wait for each save and count the failures (the screen then shows what the server said)
+      try {
+        await fsLib.setDoc(fsLib.doc(db, 'items', item.id), clean(item));
+        added++;
+      } catch (err) {
+        failed++;
+        if (!firstErr) firstErr = err.message || String(err);
+      }
+    } else {
+      putDoc('items', item);
+      added++;
+    }
+    if (isHidden) hidden++;
+    if ((added + failed) % 10 === 0) msg.textContent = `Importing… ${added + failed} of ${list.length}`;
+  }
+  // --- invoices (bill numbers and dates are kept; stock is not changed again)
+  const itemIds = new Set(oldItems.filter(o => o && o.name && Number(o.price) > 0).map(o => 'old-' + o.id));
+  let invAdded = 0, invFailed = 0;
+  const haveBills = new Set(S.invoices.map(i => Number(i.billNo)));
+  let invSkipped = 0;
+  for (const o of oldInvoices) {
+    if (sheet && haveBills.has(Number(String(o.invoiceNo).replace(/\D/g, '')))) { invSkipped++; continue; }
+    const lines = (o.lines || []).map(l => {
+      const qty = Number(l.qty) || 0;
+      const rate = Number(l.price) || 0;
+      const variant = [l.variant, l.sizePick, l.colorPick].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(' · ');
+      return { itemId: itemIds.has('old-' + l.itemId) ? 'old-' + l.itemId : null, name: String(l.name || ''), variant, qty, rate, amount: round2(Number(l.amount) || qty * rate) };
+    });
+    const discount = o.adjustType === 'discount' ? (Number(o.adjustAmount) || 0) : 0;
+    const adjustments = o.adjustType && o.adjustType !== 'discount' ? (Number(o.adjustAmount) || 0) : 0;
+    const subtotal = round2(Number(o.subtotal) || lines.reduce((t, l) => t + l.amount, 0));
+    const inv = {
+      id: 'old-inv-' + o.id,
+      billNo: Number(String(o.invoiceNo || '').replace(/\D/g, '')) || 0,
+      createdAt: /^\d{4}-\d{2}-\d{2}$/.test(o.date || '') ? new Date(o.date + 'T12:00:00+05:00').toISOString() : new Date().toISOString(),
+      client: { name: o.clientName || '', phone: o.phone || '', address: o.address || '' },
+      lines,
+      delivery: Number(o.deliveryCharges) || 0,
+      adjustments,
+      discount,
+      subtotal,
+      total: round2(Number(o.total) || 0),
+      sentOn: null,
+      orderId: null,
+      imported: true
+    };
+    try {
+      if (db) await fsLib.setDoc(fsLib.doc(db, 'invoices', inv.id), clean(inv));
+      else putDoc('invoices', inv);
+      invAdded++;
+      haveBills.add(inv.billNo);
+    } catch (err) {
+      invFailed++;
+      if (!firstErr) firstErr = err.message || String(err);
+    }
+  }
+  msg.textContent = `Saved ${added} items under ${CAT} (${hidden} hidden on the website${skipped ? `, ${skipped} skipped` : ''}${failed ? `, ${failed} FAILED` : ''}). Invoices: ${invAdded} saved${invSkipped ? `, ${invSkipped} already in the app` : ''}${invFailed ?`, ${invFailed} FAILED` : ''}${(failed || invFailed) ? `: ${firstErr}` : ''}.`;
+  toast('Import done');
+}
+$('#page-data').addEventListener('click', (e) => {
+  if (e.target.id !== 'importBtn') return;
+  const file = $('#importFile').files[0];
+  if (!file) { $('#importMsg').textContent = 'Choose the backup file first.'; return; }
+  importBackup(file);
+});
+
+
+/* ---------- Monthly earnings (from the bills) ---------- */
+let earnYear = null;
+function renderEarnings() {
+  const page = $('#page-earnings');
+  if (!page) return;
+  const years = [...new Set(S.invoices.map(i => karachiDate(i.createdAt).slice(0, 4)))].sort().reverse();
+  if (!years.length) years.push(String(new Date().getFullYear()));
+  if (!earnYear || !years.includes(earnYear)) earnYear = years[0];
+  const inYear = S.invoices.filter(i => karachiDate(i.createdAt).startsWith(earnYear));
+  const months = Array.from({ length: 12 }, (_, m) => {
+    const key = `${earnYear}-${String(m + 1).padStart(2, '0')}`;
+    const list = inYear.filter(i => karachiDate(i.createdAt).startsWith(key));
+    const sum = (f) => round2(list.reduce((t, i) => t + (Number(f(i)) || 0), 0));
+    return {
+      label: new Date(Date.UTC(Number(earnYear), m, 1)).toLocaleString('en-GB', { month: 'short', timeZone: 'UTC' }),
+      bills: list.length,
+      qty: list.reduce((t, i) => t + i.lines.reduce((q, l) => q + (Number(l.qty) || 0), 0), 0),
+      goods: sum(i => i.subtotal), delivery: sum(i => i.delivery), discount: sum(i => i.discount),
+      total: sum(i => i.total)
+    };
+  });
+  const yearTotal = round2(months.reduce((t, m) => t + m.total, 0));
+  const itemsSold = months.reduce((t, m) => t + m.qty, 0);
+  const max = Math.max(1, ...months.map(m => m.total));
+  const top = {};
+  inYear.forEach(i => i.lines.forEach(l => {
+    const k = l.name || '(item)';
+    top[k] = top[k] || { name: k, qty: 0, amount: 0 };
+    top[k].qty += Number(l.qty) || 0;
+    top[k].amount += Number(l.amount) || 0;
+  }));
+  const topList = Object.values(top).sort((a, b) => b.amount - a.amount).slice(0, 10);
+  page.innerHTML = `
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <h2 style="margin:0">Monthly earnings</h2>
+        <label style="max-width:160px">Year<select id="earnYear">${years.map(y => `<option ${y === earnYear ? 'selected' : ''}>${y}</option>`).join('')}</select></label>
+      </div>
+      <p class="muted">Total of the bills made in each month (goods, delivery and discount included). Counted when the bill is made, not when the money comes.</p>
+      <div class="earn-stats">
+        <div><span class="muted">Year total</span><strong>${fmt(yearTotal)}</strong></div>
+        <div><span class="muted">Bills</span><strong>${inYear.length}</strong></div>
+        <div><span class="muted">Items sold</span><strong>${itemsSold}</strong></div>
+      </div>
+      <div class="earn-bars">${months.map(m => `
+        <div class="earn-col" title="${m.label}: ${fmt(m.total)}">
+          <div class="earn-bar" style="height:${Math.round(m.total / max * 100)}%"></div>
+          <span>${m.label}</span>
+        </div>`).join('')}</div>
+    </div>
+    <div class="panel" style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Month</th><th class="num">Bills</th><th class="num">Items</th><th class="num">Goods</th><th class="num">Delivery</th><th class="num">Discount</th><th class="num">Total</th></tr></thead>
+        <tbody>${months.map(m => `<tr>
+          <td>${m.label}</td><td class="num">${m.bills}</td><td class="num">${m.qty}</td>
+          <td class="num">${fmt(m.goods)}</td><td class="num">${fmt(m.delivery)}</td><td class="num">${fmt(m.discount)}</td>
+          <td class="num"><strong>${fmt(m.total)}</strong></td></tr>`).join('')}</tbody>
+        <tfoot><tr><th>${earnYear}</th><th class="num">${inYear.length}</th><th class="num">${itemsSold}</th>
+          <th class="num">${fmt(round2(months.reduce((t, m) => t + m.goods, 0)))}</th>
+          <th class="num">${fmt(round2(months.reduce((t, m) => t + m.delivery, 0)))}</th>
+          <th class="num">${fmt(round2(months.reduce((t, m) => t + m.discount, 0)))}</th>
+          <th class="num">${fmt(yearTotal)}</th></tr></tfoot>
+      </table>
+    </div>
+    <div class="panel" style="overflow-x:auto">
+      <h3 style="margin-top:0">Top items in ${earnYear}</h3>
+      <table>
+        <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead>
+        <tbody>${topList.map(t => `<tr><td>${esc(t.name)}</td><td class="num">${t.qty}</td><td class="num">${fmt(round2(t.amount))}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No bills in this year.</td></tr>'}</tbody>
+      </table>
+    </div>`;
+}
+$('#page-earnings')?.addEventListener('change', (e) => {
+  if (e.target.id !== 'earnYear') return;
+  earnYear = e.target.value;
+  renderEarnings();
+});
