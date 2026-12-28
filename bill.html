@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>JSK Creation — Your Bill</title>
+  <meta name="theme-color" content="#4A0D17">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <style>
+    :root { --maroon:#6E1423; --gold-pale:#F3DFA9; --gold-text:#85591A; --teal:#0F6E6E; --ink:#241C1F; --muted:#6B5E53; --rule:#E4D4AC; --row:#F1EADA; --bg:#F2EEE5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: 'IBM Plex Sans', system-ui, sans-serif; line-height: 1.45; -webkit-text-size-adjust: 100%; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 24px 14px 40px; }
+    .sheet { background: #fff; border-radius: 10px; padding: 34px 40px 28px; box-shadow: 0 10px 34px rgba(60,45,20,.09); }
+    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+    .top img { width: 56px; height: 56px; object-fit: contain; }
+    .inv { text-align: right; font-size: .85rem; color: var(--muted); line-height: 1.5; }
+    .inv b { display: block; font-family: 'IBM Plex Mono', monospace; color: var(--ink); font-size: .92rem; }
+    .dots { margin: 16px 0 22px; border-top: 3px dotted #e6e1d6; }
+    .client { font-family: 'Fraunces', Georgia, serif; font-weight: 600; font-size: 1.5rem; margin: 0; }
+    .addr { font-size: .85rem; color: var(--muted); margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 26px; }
+    th { font-family: 'IBM Plex Mono', monospace; font-size: .66rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; text-align: left; padding: 0 6px 9px; border-bottom: 1px solid var(--ink); }
+    th.c, td.c { text-align: center; }
+    th.r, td.r { text-align: right; }
+    th.t { color: var(--teal); }
+    td { padding: 10px 6px; border-bottom: 1px solid var(--row); font-size: .9rem; vertical-align: middle; }
+    .thumb { width: 36px; height: 36px; border-radius: 8px; object-fit: cover; background: #F1E6C9; vertical-align: middle; margin-right: 10px; display: inline-block; }
+    .pill { display: inline-block; font-size: .72rem; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: var(--gold-pale); color: var(--gold-text); margin-left: 8px; vertical-align: middle; }
+    td.num { font-family: 'IBM Plex Mono', monospace; font-size: .82rem; color: var(--teal); white-space: nowrap; text-align: right; }
+    td.qty { font-size: .88rem; text-align: right; white-space: nowrap; }
+    .totals { border-top: 2px solid var(--ink); margin-top: 6px; padding-top: 10px; display: grid; justify-items: end; gap: 4px; }
+    .tl { display: flex; justify-content: flex-end; align-items: baseline; gap: 18px; font-size: .86rem; color: var(--muted); }
+    .tl b { font-family: 'IBM Plex Mono', monospace; font-weight: 500; color: var(--ink); min-width: 100px; text-align: right; font-size: .84rem; }
+    .tl.grand { margin-top: 6px; }
+    .tl.grand b { font-family: 'Fraunces', Georgia, serif; font-weight: 600; font-size: 1.4rem; color: var(--maroon); min-width: 0; }
+    .foot { margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--rule); text-align: center; font-family: 'Fraunces', Georgia, serif; font-weight: 600; font-size: .86rem; }
+    .foot span + span { margin-left: 18px; }
+    .dl { appearance: none; border: 0; cursor: pointer; width: 100%; margin-top: 16px; min-height: 50px; padding: 13px 18px; border-radius: 10px; background: var(--ink); color: #fff; font: 600 1rem 'IBM Plex Sans', system-ui, sans-serif; }
+    .dl:hover { background: var(--maroon); }
+    .dl[disabled] { opacity: .65; cursor: progress; }
+    .note { margin: 14px 4px 0; font-size: .8rem; color: var(--muted); text-align: center; line-height: 1.5; }
+    .err { background: #fff; border-radius: 10px; padding: 40px 24px; text-align: center; box-shadow: 0 10px 34px rgba(60,45,20,.09); }
+    @media (max-width: 560px) {
+      .sheet { padding: 22px 16px 18px; }
+      .col-sno, .col-price { display: none; }
+      .tl b { min-width: 86px; }
+      .tl.grand b { font-size: 1.2rem; }
+      .thumb { width: 28px; height: 28px; }
+    }
+    @media print {
+      body { background: #fff; }
+      .wrap { padding: 0; }
+      .sheet { box-shadow: none; padding: 0; }
+      .dl, .note { display: none !important; }
+    }
+  </style>
+</head>
+<body>
+<div class="wrap" id="root"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="bill-pdf.js"></script>
+<script type="module">
+import { FIREBASE_CONFIG } from './firebase-config.js';
+
+const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
+const CLOUD_ON = FIREBASE_CONFIG.projectId && FIREBASE_CONFIG.projectId !== 'YOUR_PROJECT_ID';
+const root = document.getElementById('root');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rs = n => 'Rs. ' + Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+const okImg = s => typeof s === 'string' && /^data:image\/(jpeg|png);/.test(s);
+
+function fail() {
+  root.innerHTML = '<div class="err"><h2 style="font-family:Fraunces,serif;margin:0 0 8px">Bill not found</h2><p style="color:#6B5E53;margin:0">This bill link looks incomplete. Please ask JSK Creation to send it again on WhatsApp.</p></div>';
+}
+
+function parseBill() {
+  try {
+    const b64 = location.hash.replace(/^#/, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (!b64) return null;
+    const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+    const o = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))));
+    return o && Array.isArray(o.l) && o.l.length ? o : null;
+  } catch (e) { return null; }
+}
+
+const o = parseBill();
+if (!o) { fail(); }
+else { start(o); }
+
+function start(o) {
+  const lines = o.l.map(r => ({ name: String(r[0] || ''), variant: String(r[1] || ''), qty: Number(r[2]) || 0, rate: Number(r[3]) || 0, itemId: String(r[4] || ''), unit: r[5] === 'm' ? 'm' : 'pc' }));
+  const items = {};
+  const dateStr = /^\d{8}$/.test(String(o.d))
+    ? new Date(`${o.d.slice(0, 4)}-${o.d.slice(4, 6)}-${o.d.slice(6, 8)}T12:00:00+05:00`).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Karachi' })
+    : '';
+  const subtotal = lines.reduce((s, l) => s + l.qty * l.rate, 0);
+  const delivery = Number(o.v) || 0, discount = Number(o.x) || 0;
+  const total = o.t != null ? Number(o.t) : subtotal + delivery - discount;
+
+  // Colour picture if the variant names a colour that has one, otherwise the item picture
+  function thumbFor(l) {
+    const it = items[l.itemId];
+    if (!it) return null;
+    const parts = l.variant.split(' · ');
+    const pic = (it.colorOptions || []).find(c => c.thumb && parts.includes(c.label));
+    const src = pic ? pic.thumb : it.thumb;
+    return okImg(src) ? src : null;
+  }
+
+  function render() {
+    root.innerHTML = `
+      <div class="sheet">
+        <div class="top">
+          <img src="logo-mark.png" alt="JSK">
+          <div class="inv">Invoice No.<b>${esc(o.n)}</b>${dateStr ? `Date: ${esc(dateStr)}` : ''}</div>
+        </div>
+        <div class="dots"></div>
+        <h1 class="client">${esc(o.c || 'Customer')}</h1>
+        ${o.a ? `<div class="addr">${esc(o.a)}</div>` : ''}
+        <table>
+          <thead><tr><th class="c col-sno">S.No</th><th>Item</th><th class="r">Quantity</th><th class="r t col-price">Price</th><th class="r t">Amount</th></tr></thead>
+          <tbody>${lines.map((l, i) => {
+            const t = thumbFor(l);
+            const pill = l.variant && l.variant !== 'Standard' ? `<span class="pill">${esc(l.variant.replace(/ · /g, ' + '))}</span>` : '';
+            return `<tr>
+              <td class="c col-sno">${i + 1}</td>
+              <td>${t ? `<img class="thumb" src="${t}" alt="">` : '<span class="thumb"></span>'}${esc(l.name)}${pill}</td>
+              <td class="qty">${l.qty} ${l.unit}</td>
+              <td class="num col-price">${rs(l.rate)}</td>
+              <td class="num">${rs(l.qty * l.rate)}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table>
+        <div class="totals">
+          <div class="tl"><span>Items Subtotal</span><b>${rs(subtotal)}</b></div>
+          ${discount ? `<div class="tl"><span>Discount</span><b>- ${rs(discount)}</b></div>` : ''}
+          ${delivery ? `<div class="tl"><span>Delivery Charges</span><b>${rs(delivery)}</b></div>` : ''}
+          <div class="tl grand"><span>Total Price</span><b>${rs(total)}</b></div>
+        </div>
+        <div class="foot"><span>JSK CREATION</span><span>Beads &amp; Jewellery Supply</span></div>
+      </div>
+      <button class="dl" id="dl" type="button">Download PDF</button>
+      <p class="note">To confirm your order, pay the total to the account sent to you on WhatsApp and send us the payment screenshot there.</p>`;
+    document.getElementById('dl').addEventListener('click', downloadPdf);
+  }
+
+  function billForPdf() {
+    return {
+      no: o.n, date: dateStr, client: { name: o.c || 'Customer', address: o.a || '' },
+      lines: lines.map(l => ({ name: l.name, variant: l.variant, qty: l.qty, unit: l.unit, rate: l.rate, amount: l.qty * l.rate, thumb: thumbFor(l) })),
+      subtotal, delivery, discount, total
+    };
+  }
+
+  function loadScript(src) {
+    return new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
+  }
+  async function downloadPdf() {
+    const btn = document.getElementById('dl');
+    btn.disabled = true; const label = btn.textContent; btn.textContent = 'Preparing PDF…';
+    try {
+      if (!window.jspdf) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+      const logo = await fetch('logo-mark.png').then(r => r.blob()).then(b => new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = no; fr.readAsDataURL(b); })).catch(() => null);
+      window.jskBillPdf(window.jspdf.jsPDF, billForPdf(), logo).save(`JSK-Bill-${String(o.n).replace(/[^A-Za-z0-9-]/g, '')}.pdf`);
+    } catch (e) { window.print(); }
+    setTimeout(() => { btn.disabled = false; btn.textContent = label; }, 900);
+  }
+
+  document.title = 'JSK Creation — Bill ' + (o.n || '');
+  render();
+
+  // Item pictures come from the shop's items (public), so the bill shows them once loaded
+  if (CLOUD_ON) {
+    const ids = [...new Set(lines.map(l => l.itemId).filter(Boolean))];
+    if (ids.length) (async () => {
+      try {
+        const appLib = await import(FB + 'firebase-app.js');
+        const store = await import(FB + 'firebase-firestore.js');
+        const db = store.getFirestore(appLib.initializeApp(FIREBASE_CONFIG));
+        const snap = await store.getDocs(store.collection(db, 'items'));
+        snap.docs.forEach(d => { if (ids.includes(d.id)) items[d.id] = d.data(); });
+        render();
+      } catch (e) { console.warn('Could not load item pictures', e); }
+    })();
+  }
+}
+</script>
+</body>
+</html>
