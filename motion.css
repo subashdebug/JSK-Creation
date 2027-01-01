@@ -1,0 +1,4 @@
+/* Scroll reveals: only active when motion.js confirms reduced motion is off */
+html.motion-on .reveal { opacity: 0; transform: translateY(18px); transition: opacity .55s ease, transform .55s ease; }
+html.motion-on .reveal.in { opacity: 1; transform: none; }
+html.motion-on .nav-overlay, html.motion-on .drawer, html.motion-on .checkout, html.motion-on .dialog { }
