@@ -5,7 +5,7 @@
 .wrap{max-width:440px;margin:0 auto;padding:44px 18px 36px}.foot{text-align:center;font-size:12px;letter-spacing:1px;line-height:1.8;margin-top:34px;opacity:.85}
 button{font:inherit;cursor:pointer}
 </style><style>
-:root{--bg:#F3E9E4;--ink:#7A1E2E;--blob:rgba(200,90,110,.35);--btn-bg:linear-gradient(145deg,rgba(255,255,255,.75),rgba(255,255,255,.35));--btn-border:rgba(255,255,255,.9);--btn-shadow:0 12px 30px rgba(122,30,46,.16),inset 0 1.5px 0 #fff;--ibg:rgba(122,30,46,.07);--prim-bg:#7A1E2E;--prim-ink:#FAF8F5;--prim-shadow:0 12px 28px rgba(122,30,46,.35);--copy-bg:rgba(255,255,255,.55);--copy-border:#fff;--mark-line:#7A1E2E;--knob-bg:#FFFFFF;--knob-ink:#7A1E2E;--sw-bg:#FAF8F5;}
+:root{--logo:clamp(56px,12.5vh,104px);--bg:#F3E9E4;--ink:#7A1E2E;--blob:rgba(200,90,110,.35);--btn-bg:linear-gradient(145deg,rgba(255,255,255,.75),rgba(255,255,255,.35));--btn-border:rgba(255,255,255,.9);--btn-shadow:0 12px 30px rgba(122,30,46,.16),inset 0 1.5px 0 #fff;--ibg:rgba(122,30,46,.07);--prim-bg:#7A1E2E;--prim-ink:#FAF8F5;--prim-shadow:0 12px 28px rgba(122,30,46,.35);--copy-bg:rgba(255,255,255,.55);--copy-border:#fff;--mark-line:#7A1E2E;--knob-bg:#FFFFFF;--knob-ink:#7A1E2E;--sw-bg:#FAF8F5;}
 :root[data-theme="dark"]{--bg:#2A0910;--ink:#FAF8F5;--blob:rgba(200,70,95,.35);--btn-bg:linear-gradient(145deg,rgba(255,255,255,.16),rgba(255,255,255,.04));--btn-border:rgba(255,255,255,.28);--btn-shadow:0 12px 30px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.25);--ibg:rgba(255,255,255,.08);--prim-bg:#FAF8F5;--prim-ink:#7A1E2E;--prim-shadow:0 12px 28px rgba(0,0,0,.4);--copy-bg:rgba(255,255,255,.08);--copy-border:rgba(255,255,255,.35);--mark-line:#FAF8F5;--knob-bg:#FAF8F5;--knob-ink:#5A1322;--sw-bg:#4A0F1C;}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;color:var(--ink);font-family:'Montserrat',sans-serif;background:var(--bg);background-attachment:fixed;overflow-x:hidden;position:relative;transition:background .4s ease,color .4s ease}
@@ -37,18 +37,18 @@ body::after{content:"";position:fixed;z-index:0;width:420px;height:420px;right:-
 
 /* compact sizing for small phones */
 .wrap{max-width:400px;padding:16px 16px 26px}
-.brand{padding:16px 14px 14px;margin-bottom:14px}
-.mark{width:76px;height:76px;font-size:30px}
-.name{margin-top:16px;font-size:32px}
+.brand{padding:18px 14px 16px;margin-bottom:16px}
+.mark{width:var(--logo);height:var(--logo);font-size:calc(var(--logo)*.38)}
+.name{margin-top:clamp(10px,2vh,18px);font-size:calc(var(--logo)*.42)}
 .tag{margin-top:10px;font-size:9.5px;letter-spacing:2.5px}
-.btn{padding:10px 14px;margin-bottom:9px;gap:12px;border-radius:20px}
-.ico{width:34px;height:34px}
-.ico svg{width:15px;height:15px}
-.txt b{font-size:14.5px}
-.txt small{font-size:12px;margin-top:2px}
-.arrow{font-size:18px}
-.copy{font-size:14px;margin-top:10px;padding:12px}
-.foot{margin-top:22px;font-size:10.5px;line-height:1.6}
+.btn{padding:13px 16px;margin-bottom:10px;gap:14px;border-radius:22px}
+.ico{width:38px;height:38px}
+.ico svg{width:17px;height:17px}
+.txt b{font-size:15.5px}
+.txt small{font-size:12.5px;margin-top:2px}
+.arrow{font-size:20px}
+.copy{font-size:15px;margin-top:10px;padding:13px}
+.foot{margin-top:24px;font-size:11px;line-height:1.6}
 .switch{width:64px;height:35px}
 .knob{width:28px;height:28px;top:3px;left:3px}
 .switch[aria-checked="true"] .knob{transform:translateX(29px)}
