@@ -1,0 +1,219 @@
+From 1094a0cd9d6cc90bbd4aff00bd3a45fa7c8c1de8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 16:33:04 +0500
+Subject: [PATCH] Fix Bill Banayen and take stock out when an order arrives
+
+- billOrder referenced an undefined variable (o) so the button threw and did nothing
+- stock is taken out of the warehouse as soon as a pending website order arrives
+  (transaction on the order doc, so only one open tab does it)
+- dismissing a pending order puts its stock back
+- billing an order does not take the stock out a second time
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AukEaU9H4YK7rJU1wsjfdJ
+---
+ warehouse-app.js | 109 ++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 94 insertions(+), 15 deletions(-)
+
+diff --git a/warehouse-app.js b/warehouse-app.js
+index b95daa8..48f2c06 100644
+--- a/warehouse-app.js
++++ b/warehouse-app.js
+@@ -37,6 +37,7 @@ window.firebaseReady = (async function () {
+       reauthenticateWithCredential: authMod.reauthenticateWithCredential,
+       EmailAuthProvider: authMod.EmailAuthProvider,
+       doc: fsMod.doc,
++      runTransaction: fsMod.runTransaction,
+       getDoc: fsMod.getDoc,
+       setDoc: fsMod.setDoc,
+       collection: fsMod.collection,
+@@ -1468,6 +1469,10 @@ function fastSrc(src) {
+               var tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+               return tb - ta;
+             });
++          // take stock out for every pending order that has not been cut yet
++          state.orders.forEach(function (o) {
++            if (o.status === "pending" && !o.stockCut) cutOrderStock(o);
++          });
+           // a new order arriving must not wipe a half-filled item form
+           if (state.view !== "item-form") render();
+         },
+@@ -1512,8 +1517,72 @@ function fastSrc(src) {
+     }
+   }
+ 
++  /* Stock is taken out of the warehouse the moment a website order arrives.
++     A Firestore transaction on the order doc makes sure only one open
++     warehouse tab does it. The lines taken out are saved on the order so
++     a dismissed order can put exactly the same pieces back. */
++  function orderPicksFor(order) {
++    return (order.lines || []).map(function (l) {
++      var found = resolveLineItem({ itemId: l.itemId, name: l.name });
++      return hydratePicks({
++        id: uid(),
++        itemId: found ? found.id : l.itemId,
++        qty: Number(l.qty) || 0,
++        query: l.name || "",
++        price: typeof l.price === "number" ? l.price : undefined,
++        variant: l.variant || "",
++      });
++    });
++  }
++  async function cutOrderStock(order) {
++    if (order.stockCutBusy) return;
++    order.stockCutBusy = true;
++    try {
++      var fb = await window.firebaseReady;
++      if (!fb || !fb.ok || !fb.runTransaction) return;
++      var ref = fb.doc(fb.db, "orders", order.id);
++      var picks = orderPicksFor(order);
++      var done = await fb.runTransaction(fb.db, async function (tx) {
++        var snap = await tx.get(ref);
++        var data = snap.data() || {};
++        if (data.stockCut || data.status !== "pending") return false;
++        tx.update(ref, { stockCut: true, stockCutLines: picks.map(function (l) {
++          return { itemId: l.itemId || "", qty: Number(l.qty) || 0, colorPick: l.colorPick || "", sizePick: l.sizePick || "" };
++        }) });
++        return true;
++      });
++      if (!done) return;
++      order.stockCut = true;
++      picks.forEach(function (l) {
++        var item = state.items.find(function (i) { return i.id === l.itemId; });
++        if (item) adjustStock(item, l, -1);
++      });
++      saveItems();
++      render();
++    } catch (e) {
++      console.warn("Could not take stock out for order:", e);
++    } finally {
++      order.stockCutBusy = false;
++    }
++  }
++  function putOrderStockBack(order) {
++    if (!order.stockCut) return;
++    (order.stockCutLines || []).forEach(function (l) {
++      var item = state.items.find(function (i) { return i.id === l.itemId; });
++      if (item) adjustStock(item, l, 1);
++    });
++    order.stockCut = false;
++    saveItems();
++  }
++
+   function dismissOrder(orderId) {
+-    setOrderStatus(orderId, "dismissed");
++    var order = state.orders.find(function (o) { return o.id === orderId; });
++    if (order && order.stockCut && order.status === "pending") {
++      putOrderStockBack(order);
++      setOrderStatus(orderId, "dismissed", { stockCut: false });
++    } else {
++      setOrderStatus(orderId, "dismissed");
++    }
+     render();
+   }
+ 
+@@ -1543,7 +1612,7 @@ function fastSrc(src) {
+     var addressBits = [cust.address, cust.city].filter(Boolean).join(", ");
+     state.draft = {
+       invoiceNo: "JSK-" + state.invoiceCounter,
+-      deliveryCharges: Number(o.deliveryCharges) || 0,
++      deliveryCharges: Number(order.deliveryCharges) || 0,
+       date: new Date().toISOString().slice(0, 10),
+       clientName: cust.name || "",
+       phone: cust.phone || "",
+@@ -1563,6 +1632,8 @@ function fastSrc(src) {
+         });
+       }),
+       sourceOrderId: order.id,
++      // stock for this order was already taken out when the order arrived
++      stockFromOrder: !!order.stockCut,
+     };
+     state.editingInvoiceId = null;
+     state.editingSnapshot = null;
+@@ -2383,7 +2454,9 @@ function fastSrc(src) {
+ 
+   /* ================= navigation ================= */
+   function abandonEditIfAny() {
+-    if (state.editingInvoiceId && state.editingSnapshot) {
++    /* an invoice that came from an order never gave its stock back when editing
++       started, so there is nothing to take out again here */
++    if (state.editingInvoiceId && state.editingSnapshot && !(state.draft && state.draft.stockFromOrder)) {
+       state.editingSnapshot.forEach(function (l) {
+         var item = state.items.find(function (i) {
+           return i.id === l.itemId;
+@@ -3390,7 +3463,7 @@ function fastSrc(src) {
+         );
+         return;
+       }
+-      if (item && l.qty > item.qty) {
++      if (item && !state.draft.stockFromOrder && l.qty > item.qty) {
+         errs.push(
+           "Only " +
+             item.qty +
+@@ -3404,7 +3477,7 @@ function fastSrc(src) {
+       if (item && l.qty <= 0) {
+         errs.push("Quantity for " + item.name + " must be greater than 0.");
+       }
+-      if (item) {
++      if (item && !state.draft.stockFromOrder) {
+         var cO = colorOptOf(item, l.colorPick);
+         if (optHasQty(cO) && l.qty > Number(cO.qty)) {
+           errs.push("Only " + Number(cO.qty) + " " + unitLabel(item.unit) + " of " + item.name + " in " + cO.name + " colour in stock.");
+@@ -3467,12 +3540,14 @@ function fastSrc(src) {
+     var adjustType = adjustAmount ? state.draft.adjustType : "";
+     var total = subtotal + deliveryCharges - draftDiscount();
+ 
+-    lines.forEach(function (l) {
+-      var item = state.items.find(function (i) {
+-        return i.id === l.itemId;
++    if (!state.draft.stockFromOrder) {
++      lines.forEach(function (l) {
++        var item = state.items.find(function (i) {
++          return i.id === l.itemId;
++        });
++        if (item) adjustStock(item, l, -1);
+       });
+-      if (item) adjustStock(item, l, -1);
+-    });
++    }
+ 
+     var savedId;
+     if (state.editingInvoiceId) {
+@@ -3508,6 +3583,7 @@ function fastSrc(src) {
+         total: total,
+         adjustType: adjustType,
+         adjustAmount: adjustAmount,
++        stockFromOrder: !!state.draft.stockFromOrder,
+       };
+       state.invoices.unshift(invoice);
+       savedId = invoice.id;
+@@ -3550,11 +3626,13 @@ function fastSrc(src) {
+     });
+     if (!inv) return;
+     // put this invoice's quantities back into stock so they can be re-allocated / adjusted
+-    inv.lines.forEach(function (l) {
+-      var item = resolveLineItem({ itemId: l.itemId, name: nameWithoutVariant(l.name || "", l.variant || "") });
+-      if (item) adjustStock(item, l, 1);
+-    });
+-    saveItems();
++    if (!inv.stockFromOrder) {
++      inv.lines.forEach(function (l) {
++        var item = resolveLineItem({ itemId: l.itemId, name: nameWithoutVariant(l.name || "", l.variant || "") });
++        if (item) adjustStock(item, l, 1);
++      });
++      saveItems();
++    }
+     state.editingInvoiceId = inv.id;
+     state.editingSnapshot = inv.lines.map(function (l) {
+       return { itemId: l.itemId, qty: l.qty, colorPick: l.colorPick || "", sizePick: l.sizePick || "" };
+@@ -3565,6 +3643,7 @@ function fastSrc(src) {
+       adjustType: inv.adjustType || "",
+       adjustAmount: inv.adjustAmount || "",
+       date: inv.date,
++      stockFromOrder: !!inv.stockFromOrder,
+       clientName: inv.clientName,
+       phone: inv.phone || "",
+       address: inv.address || "",
+-- 
+2.43.0
+
